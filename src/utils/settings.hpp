@@ -5,6 +5,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <deps/imgui/imgui.h>
@@ -474,9 +475,17 @@ static void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
         ImGui::Indent();
         ImGui::TreePop();
       }
+      // The Depth of Field section starts collapsed. Each section's open state is
+      // kept here and re-applied every frame, so a section only changes when the
+      // user clicks its header (ImGui's own stored state could otherwise reset).
+      static std::unordered_map<std::string, bool> section_open_state;
+      const bool start_closed = setting->section == "Depth of Field";
+      const auto remembered = section_open_state.try_emplace(setting->section, !start_closed).first;
+      ImGui::SetNextItemOpen(remembered->second, ImGuiCond_Always);
       open_node = ImGui::TreeNodeEx(
           setting->section.c_str(),
-          ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_SpanFullWidth);
+          ImGuiTreeNodeFlags_SpanFullWidth);
+      remembered->second = open_node;
       if (open_node) {
         ImGui::Unindent();
       }

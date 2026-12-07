@@ -74,6 +74,10 @@ struct AdapterPrepareInfo {
   float dlaa_sharpening = 0.f;
   float dlaa_sharpening_normalization = 1.f;
   bool one_time_submit = false;
+  // The game reset its TAA history this frame (a camera cut or a new scene): the same
+  // reset DLSS / FSR get. GI drops its history too, so no light from the last shot
+  // blends into the new one.
+  bool history_reset = false;
 };
 
 /*

@@ -1,0 +1,162 @@
+Detroit: Become Human - DGI Detroit Graphical Improvements (SSSR / XeGTAO / SSGI + FSR / DLSS)
+=============================================================================================
+
+What this is
+  DGI - Detroit Graphical Improvements (experimental, unofficial), built on the
+  RenoDX Detroit HDR mod (decoded-brain's RenoDX Detroit mod). It adds:
+    - Reflections: the game's SSR replaced with AMD FidelityFX SSSR, with an
+      optional reflection cache and AMD FidelityFX reflection denoiser
+    - Ambient occlusion: the game's AO replaced with Intel XeGTAO, CORTAO or
+      GT-VBAO
+    - Global illumination: SSGI added (Visibility Bitmask, GT-VBGI or CORTAO)
+    - Contact shadows (experimental, off by default): fine sun shadows under
+      shoes, in folds of clothing and behind small objects (Bend Studio's
+      screen-space shadows)
+    - Depth of field: the game's own, or the sharper-edged Clean and
+      Cinematic modes
+    - Bloom and film grain controls
+    - Upscaling: AMD FSR 3.1 on any GPU, and NVIDIA DLSS on RTX cards
+      (DLSS 5 Neural Rendering is supported)
+    - HDR10 output (RenoDX): tone mapping and peak-brightness handling
+    - Ultrawide support and lower resolution presets
+    - Frame generation (experimental, off by default): AMD FSR on any GPU,
+      or NVIDIA DLSS on RTX 40 / 50 cards (needs NVIDIA's files, see below)
+    - Frame limit (off by default), and an optional cap while alt-tabbed
+    - Ray tracing (experimental, off by default): ray-traced reflections,
+      sun shadows, ambient occlusion and bounce light, on RTX / RX 6000 and
+      newer cards
+    - Motion blur and colour looks (film print, natural, night vision,
+      halation), all at the game's own look by default
+  Works with Steam and Epic copies. (The lower-resolution presets need the
+  Epic exe; the launcher patches it for you.)
+
+  Licences and credits are in LICENSE and THIRD_PARTY_NOTICES.md.
+
+What is in this folder
+  Detroit DGI Launcher.exe    the launcher - use this for everything
+  mod\                        the mod files the launcher installs
+  mod\rt\                     the ray-tracing version of the mod (used only
+                              while ray tracing is on)
+  Patch Detroit exe.cmd       only needed if you do not use the launcher
+  LICENSE-FidelityFX.md       AMD's licence for the FSR runtime
+  LICENSE, THIRD_PARTY_NOTICES.md, licenses\   licences and credits (keep them with the mod)
+
+Install
+  1. Unzip this folder anywhere (keep the "mod" folder next to the launcher).
+
+  2. Clear out old attempts in the game folder (for example
+     E:\Games\DetroitBecomeHuman):
+       - OptiScaler: delete winmm.dll and OptiScaler.ini.
+       - Any other DLSS / frame-generation mod: remove its files
+         (dbh_layer.cfg, the dbh_layer DLL, any nvngx*.dll you added for it).
+       - Remove older renodx-detroitbecomehuman*.addon64 files.
+
+  3. Install ReShade 6.8 or newer WITH FULL ADD-ON SUPPORT:
+       Run the ReShade installer, pick DetroitBecomeHuman.exe, choose Vulkan,
+       and when asked, pick the version with add-on support.
+
+  4. Run "Detroit DGI Launcher.exe".
+       - It finds the game by itself. If not, click Browse and choose the
+         folder that contains DetroitBecomeHuman.exe.
+       - Click "Install / update mod files". On an Epic copy this also patches
+         the game exe so the lower resolution presets work.
+       - If it says access was denied, click Yes to restart the launcher as
+         administrator.
+
+  5. Choose your settings in the launcher, then click "Launch game":
+       - Upscaler: Auto uses DLSS on an RTX card that has nvngx_dlss.dll in
+         the game folder, otherwise FSR. nvngx_dlss.dll is not included; it
+         is in the same NVIDIA Streamline download as the frame generation
+         files (see "Frame generation" below).
+       - Quality preset: Native AA (100%), Quality, Balanced, Performance or
+         Ultra Performance. On a 4K display, Performance is a good start.
+       - Uncap FPS: removes the game's frame limit.
+       - Frame limit (off by default): caps the frames per second on screen.
+         With G-Sync or FreeSync, set it a few fps under your refresh rate
+         (about 189 at 200 Hz, 58 at 60 Hz). Needs Uncap FPS on to go above
+         30 or 60. "When alt-tabbed" caps the game while it is in the
+         background (0 = off).
+     The banner at the top of the launcher says "Ready to play." when
+     everything is set. Start the game once, quit at the main menu, and start
+     it again (the first launch registers the add-on).
+
+Everyday use
+  - "Mod enabled": untick it to play without the mod. Tick it to turn it back
+    on.
+  - "Advanced" on a settings card shows its extra settings (for example
+    sharpening, the FSR version and the DLSS preset on the Upscaling page).
+    The defaults are the tested ones.
+  - "Large text (for TVs)": bigger launcher for a TV (restarts the launcher).
+  - "Copy diagnostics": copies your settings and the key lines of ReShade.log
+    to the clipboard. Paste it into a bug report.
+  - "Uninstall mod": removes the mod files and restores the original exe.
+    ReShade itself is not touched.
+  - After a game update or an Epic "verify", click "Install / update mod
+    files" again (it patches the exe again if needed).
+
+HDR
+  - If you use HDR, turn off Windows Auto HDR and NVIDIA RTX HDR so the
+    picture is not converted twice.
+
+Frame generation (experimental, off by default)
+  - Adds a generated frame after every rendered frame, so about twice as
+    many frames are shown. It switches itself off in menus, pause and
+    loading screens. Works best from about 60 fps rendered.
+  - Turn it on on the launcher's Upscaling page ("Frame generation") and pick
+    the Method. It needs DLSS / FSR upscaling on, and takes effect the next
+    time the game starts.
+  - AMD FSR: works on any GPU. Its file (amd_fidelityfx_framegeneration_vk.dll)
+    is included and installed with the mod.
+  - NVIDIA DLSS: needs an RTX 40 or 50 series card and NVIDIA's Streamline
+    files, which can't be included with the mod. Get them from NVIDIA's free
+    Streamline SDK 2.14.16 (the version DGI is tested with):
+      https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16
+    Download streamline-sdk-v2.14.16.zip (not the aarch64 or arm64ec ones),
+    open its bin\x64 folder and copy these six files into the game folder
+    (the one with DetroitBecomeHuman.exe):
+      sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll,
+      sl.pcl.dll, nvngx_dlssg.dll
+    The same bin\x64 folder has nvngx_dlss.dll, which DLSS upscaling needs.
+    The launcher tells you if any are missing. NVIDIA mode also turns on
+    NVIDIA Reflex.
+  - Turn NVIDIA Smooth Motion off while using frame generation.
+  - It needs Full screen or Borderless display mode (in Windowed mode the
+    game uses an SDR picture, and frame generation and HDR don't run).
+
+Ray tracing (experimental, off by default)
+  - Real rays for reflections, so shiny floors, wet streets and glass can show
+    what is beside, above or behind the camera. Sun shadows, ambient
+    occlusion and bounce light can be ray traced too.
+  - Needs a GPU with ray tracing: NVIDIA RTX 20 series or newer, or AMD RX
+    6000 or newer. It costs a lot: roughly 5 to 15 ms per frame and up to
+    about 1 GB of video memory.
+  - Turn it on on the launcher's Ray Tracing page. The launcher then puts the
+    ray-tracing version of the mod (from mod\rt) into the game folder, and
+    puts the normal one back when you turn it off. The game must be closed;
+    it takes effect the next time the game starts.
+  - The ray-traced effects work on their own: the Global Illumination,
+    Reflections and Ambient Occlusion pages can stay off. While ray tracing
+    is on, the settings it replaces there are greyed out (they are kept for
+    when it is off). With the switch off, the launcher puts the normal mod
+    back, so ray tracing costs nothing then. In the game, the
+    "DGI Ray Tracing" window of the ReShade overlay has the same settings,
+    and F12 switches ray tracing off and on to compare (the key can be
+    changed on the Ray Tracing page).
+
+In the game
+  - Press Home to open ReShade. The "Upscaling" section of the RenoDX Detroit
+    Effects tab shows the status line: it should say that the upscaler
+    produced a valid result for this frame.
+  - Depth of field: the launcher's Depth of Field & Blur page chooses Vanilla (the
+    game's own), Clean (the launcher's default) or Cinematic.
+  - Contact shadows are experimental and off by default. Turn them on on the
+    launcher's Global Illumination page, or in the Shadows and AO section of
+    the RenoDX Detroit Effects tab. They work outdoors where the game has sun
+    shadows, and need DLSS / FSR upscaling on.
+  - Bloom and film grain are set in the RenoDX tab.
+
+Notes
+  - The exe patch only supports the Epic build. Ultrawide works on Steam and
+    Epic.
+  - If the game crashes, ReShade.log in the game folder shows what the
+    upscaler did.

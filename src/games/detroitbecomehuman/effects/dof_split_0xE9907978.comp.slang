@@ -221,7 +221,11 @@ void main()
     float farCocSum = 0.0;
     vec3 farColorSum = vec3(0.0);
     float farCount = 0.0;
-    if (coarseFar || enhanced)
+    // DGI fix (Dec 6 2026, Nexus report "Blurry and UWD cropped"): the far layer only exists in tiles the game's
+    // prepass marks for background blur, in every mode, as in Vanilla. While the player walks around the game
+    // leaves that map empty but its lens values still hold a focus distance, so Clean / Cinematic used to blur
+    // the whole background there where Vanilla stays sharp. Inside marked tiles Enhanced still refines per pixel.
+    if (coarseFar)
     {
         for (int i = 0; i < 4; ++i)
         {

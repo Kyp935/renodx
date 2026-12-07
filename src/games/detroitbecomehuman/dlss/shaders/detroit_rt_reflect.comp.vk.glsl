@@ -1,0 +1,13 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+
+// Detroit RT reflections (research only; DETROIT_RT_POC, RtPoc=4): the ray-traced reflection pass
+// without cubemap aiming. The body is in detroit_rt_reflect.glsli.
+//
+// SPDX-License-Identifier: MIT
+
+#define RT_AIM 0
+#include "detroit_rt_reflect.glsli"

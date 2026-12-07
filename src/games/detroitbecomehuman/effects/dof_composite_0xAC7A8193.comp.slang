@@ -310,7 +310,10 @@ vec3 CompositeEnhanced(
         ? clamp(CUSTOM_DOF_VANILLA_TRANSITION, 0.0, 1.0)
         : 0.0;
     vec3 farResult = sharpColor;
-    if (farCoc > 0.0)
+    // DGI fix (Dec 6 2026): background blur only where the game's prepass marks it (coarse.y), as in
+    // CompositeVanilla. Without this check Clean / Cinematic blurred the background from depth alone while the
+    // player walks around, where the game itself shows no depth of field. See the split pass.
+    if (farCoc > 0.0 && coarse.y > 0.0)
     {
         // Resolve the authored layer unconditionally inside the full-resolution
         // far gate. High controls contribution with a smooth CoC weight below;

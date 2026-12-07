@@ -23,6 +23,11 @@ struct Evaluation {
   bool output_valid = false;
   bool suppress_final_cas = false;
   bool effective_reset = false;
+  // Why DLSS / FSR had to reset this frame on its own (Dec 5 2026, author: "what are the required resets"): 0 = none
+  // (or only the game's), 1 = the first frame after it started or reconnected, 2 = its settings changed (rebuilt),
+  // 3 = the frame(s) before could not use it (skipped_reason says why: a menu, pause, load or a missing input).
+  std::uint32_t required_reset = 0u;
+  dlss_policy::FallbackReason skipped_reason = dlss_policy::FallbackReason::kBridgeUnavailable;
 };
 
 enum class EvaluationStage : std::uint32_t {
@@ -148,7 +153,7 @@ class TemporalResetGate {
          && settings.abi_version == DETROIT_DLSS_ABI_VERSION
          && settings.mode == mode && settings.output_width == output_width
          && settings.output_height == output_height
-         && dlss_policy::HasFixedNativeExtent(settings);
+         && dlss_policy::HasUsableModeExtent(settings);
 }
 
 class Client {
@@ -203,7 +208,7 @@ class Client {
             != DETROIT_DLSS_RESULT_SUCCESS
         || candidate.output_width != output_width
         || candidate.output_height != output_height
-        || !dlss_policy::HasFixedNativeExtent(candidate)) {
+        || !dlss_policy::HasUsableModeExtent(candidate)) {
       return false;
     }
     *settings = candidate;
@@ -416,6 +421,8 @@ class Client {
                             EvaluationStage stage,
                             Evaluation evaluation) {
       reset_gate_.RequireReset();
+      last_skip_reason_ = evaluation.reason;
+      skipped_since_success_ = true;
       return finish(stage, evaluation);
     };
 
@@ -476,6 +483,14 @@ class Client {
             });
       }
     }
+#ifdef DETROIT_UPSCALER_FSR
+    // The bridge publishes the accepted render range; the game's Resolution
+    // Scaling picks the actual render extent each frame.
+    if (mode != DETROIT_DLSS_MODE_NATIVE) {
+      settings.render_width = inputs.render_width;
+      settings.render_height = inputs.render_height;
+    }
+#endif
     if (diagnostics != nullptr) diagnostics->settings = settings;
 
     const auto eligibility =
@@ -514,6 +529,15 @@ class Client {
     }
 
     DetroitDlssTemporalFrameInputs effective_inputs = inputs;
+    // A reset DLSS / FSR needs on its own (first frame, rebuilt, or after skipped frames) is marked as a scene load,
+    // so the camera cut check (vulkan_layer.cpp CameraCutCheck, Dec 5 2026) never drops it.
+    const bool required_reset = feature_reconfigured || reset_gate_.IsPending();
+    const std::uint32_t required_kind = !required_reset              ? 0u
+                                        : !ever_succeeded_            ? 1u
+                                        : feature_reconfigured        ? 2u
+                                        : skipped_since_success_      ? 3u
+                                                                      : 1u;
+    if (required_reset) effective_inputs.flags |= DETROIT_DLSS_FRAME_SCENE_LOADED;
     effective_inputs.reset =
         reset_gate_.Apply(inputs.reset, feature_reconfigured);
     if (diagnostics != nullptr) {
@@ -562,6 +586,9 @@ class Client {
           });
     }
     reset_gate_.RecordSuccess();
+    const auto skipped_reason = last_skip_reason_;
+    ever_succeeded_ = true;
+    skipped_since_success_ = false;
     return finish(
         EvaluationStage::kSuccess,
         {
@@ -571,6 +598,8 @@ class Client {
             .output_valid = outcome.use_dlss_output,
             .suppress_final_cas = outcome.suppress_final_cas,
             .effective_reset = effective_inputs.reset != 0u,
+            .required_reset = required_kind,
+            .skipped_reason = skipped_reason,
         });
   }
 
@@ -698,6 +727,10 @@ class Client {
   TemporalResetGate reset_gate_ = {};
   bool connected_ = false;
   bool configured_ = false;
+  // For Evaluation::required_reset (Dec 5 2026).
+  bool ever_succeeded_ = false;
+  bool skipped_since_success_ = false;
+  dlss_policy::FallbackReason last_skip_reason_ = dlss_policy::FallbackReason::kBridgeUnavailable;
 };
 
 inline Client client;

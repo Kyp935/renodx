@@ -32,6 +32,31 @@ target_sources(detroitbecomehuman-effects PRIVATE
   adapter_shaders.cpp
   adapter_shaders.hpp
   feature_recording_registry.hpp
+  sssr_runtime.cpp
+  sssr_runtime.hpp
+  sssr_bridge.hpp
+  sssr_state.hpp
+  xegtao_runtime.cpp
+  xegtao_runtime.hpp
+  xegtao_bridge.hpp
+  xegtao_state.hpp
+  # The game's albedo for the GI (Dec 2 2026 merge, from the RT build; Global Illumination's Material Colors, Off by
+  # default, restart to apply): patches the material shaders to also write their albedo.
+  albedo_probe.cpp
+  albedo_probe.hpp
+  albedo_spirv.hpp
+  # Shadows Before Glass (Dec 3 2026; Off by default, restart to apply): a copy of the lit image from before the game's
+  # transparency pass, through the albedo output's hooks.
+  glass_copy.cpp
+  glass_copy.hpp
+  # Texture Sharpness (Dec 3 2026; Off by default, restart to apply): a texture LOD bias on the game's material samplers.
+  texture_bias.hpp
+  # Jitter Pattern (Dec 3 2026; Off by default, restart to apply): AMD's / NVIDIA's Halton jitter in the game's picker.
+  jitter_patch.hpp
+  # Frame Capture (Dec 3 2026; test tool, does nothing until its key or request file): pictures + flicker report.
+  frame_capture.hpp
+  # Camera Freeze (Dec 3 2026; test tool, Off by default, restart to apply): the game's developer free camera.
+  camera_freeze.hpp
 )
 add_dependencies(
   detroitbecomehuman-effects
@@ -77,4 +102,64 @@ if(TARGET detroitbecomehuman_rgb9e5_adapter_tests)
     detroitbecomehuman_rgb9e5_adapter_tests
     detroitbecomehuman_dlss_embedded-shaders
   )
+endif()
+
+# ---------------------------------------------------------------------------
+# AMD FidelityFX Super Resolution backend (replaces NGX calls at runtime).
+# Headers live in ffx/api, ffx/upscalers; signed runtime DLLs in ffx/bin.
+# ---------------------------------------------------------------------------
+set(DETROIT_FFX_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/ffx")
+if(EXISTS "${DETROIT_FFX_ROOT}/api/include/ffx_api.h")
+  option(DETROIT_UPSCALER_FSR "Build the Detroit temporal integration with AMD FSR" ON)
+else()
+  set(DETROIT_UPSCALER_FSR OFF)
+endif()
+
+if(DETROIT_UPSCALER_FSR)
+  message(STATUS "Detroit: building with the AMD FSR backend")
+  target_sources(detroitbecomehuman-effects PRIVATE
+    fsr_backend.cpp
+    fsr_backend.hpp
+    fg_swapchain.cpp
+    fg_swapchain.hpp
+    # NVIDIA DLSS frame generation through Streamline (headers in sl/, MIT).
+    fg_streamline.cpp
+    fg_streamline.hpp
+  )
+  target_compile_definitions(detroitbecomehuman-effects PRIVATE DETROIT_UPSCALER_FSR=1)
+  target_include_directories(detroitbecomehuman-effects PRIVATE
+    "${DETROIT_FFX_ROOT}/api/include"
+    "${DETROIT_FFX_ROOT}/upscalers/include"
+  )
+  add_custom_target(detroitbecomehuman_fsr_runtime_copy
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      "${DETROIT_FFX_ROOT}/bin/amd_fidelityfx_loader_vk.dll"
+      "${DETROIT_FFX_ROOT}/bin/amd_fidelityfx_upscaler_vk.dll"
+      "$<TARGET_FILE_DIR:detroitbecomehuman-effects>"
+  )
+  add_dependencies(detroitbecomehuman-effects detroitbecomehuman_fsr_runtime_copy)
+endif()
+
+# Ray-tracing proof of concept (research only; never in a release build).
+option(DETROIT_RT_POC "Build the ray-tracing proof of concept (research only)" OFF)
+if(DETROIT_RT_POC)
+  message(STATUS "Detroit: building the ray-tracing proof of concept (DETROIT_RT_POC)")
+  target_sources(detroitbecomehuman-effects PRIVATE
+    rt_poc.cpp
+    rt_poc.hpp
+  )
+  target_compile_definitions(detroitbecomehuman-effects PRIVATE DETROIT_RT_POC=1)
+endif()
+
+# Testing tools (Dec 3 2026, author: anything players don't need goes in a testing-only build): the debug views, Frame
+# Capture / Camera Freeze, the RT test label and keys, the looks / motion blur test files, the probes and the test-only
+# ray-tracing ini keys. Off in every release build; on only in the test build (wip\test-build\build-test.cmd, which
+# uses its own build folder because CMake keeps option values).
+option(DETROIT_TEST_TOOLS "Build the testing tools (test build only, never a release)" OFF)
+if(DETROIT_TEST_TOOLS)
+  message(STATUS "Detroit: building the testing tools (DETROIT_TEST_TOOLS)")
+  target_compile_definitions(detroitbecomehuman-effects PRIVATE DETROIT_TEST_TOOLS=1)
+  if(TARGET detroitbecomehuman)
+    target_compile_definitions(detroitbecomehuman PRIVATE DETROIT_TEST_TOOLS=1)
+  endif()
 endif()

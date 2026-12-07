@@ -32,6 +32,7 @@
 #include "../../../utils/shader.hpp"
 #include "dlss_bridge_client.hpp"
 #include "embedded_bootstrap.hpp"
+#include "mapped_read.hpp"
 #include "../supported_build.hpp"
 #include "taa_contract.hpp"
 #include "temporal_mode_state.hpp"
@@ -200,6 +201,13 @@ inline std::atomic<float> dlaa_sharpening_normalization = 1.f;
 // scene composite, and run DLSS only on that main-view set.
 inline std::shared_mutex main_temporal_command_list_mutex;
 inline std::unordered_set<std::uint64_t> main_temporal_command_lists;
+// Dec 5 2026 (author: one-frame flashes of the plain game while walking, many at mission starts): the game keeps adding
+// command buffers, and the first TAA in each new one stayed native until the scene composite marked it (no DLSS and
+// none of the adapter's effects that frame). The output images (b16) the main view's TAA writes: a new command buffer
+// whose TAA writes one of them is the main view at once. Auxiliary TAA passes write other images and stay native.
+inline std::array<std::atomic<std::uint64_t>, 4u> main_temporal_output_images = {};
+inline std::atomic<std::uint32_t> main_temporal_output_next{0u};
+inline std::atomic<std::uint32_t> main_temporal_learned_by_output{0u};
 inline thread_local std::uint64_t latest_temporal_command_list = 0u;
 inline thread_local std::uint64_t latest_temporal_dispatch_serial = 0u;
 inline thread_local reshade::api::pipeline native_temporal_pipeline = {0u};
@@ -805,6 +813,8 @@ inline bool OnCopySparseDescriptorTables(
                      | DETROIT_DLSS_CONSTANTS_EFFECTIVE_OFFSET_VALID
                      | DETROIT_DLSS_CONSTANTS_RANGE_VALID,
   };
+  dlss::embedded::MappedBufferReadDiagnostics local_read = {};
+  auto* read_diagnostics = diagnostics != nullptr ? &diagnostics->persistent_read : &local_read;
   const bool persistent_read =
       dlss::embedded::ReadPersistentlyMappedBufferRange(
           device->get_native(),
@@ -812,7 +822,12 @@ inline bool OnCopySparseDescriptorTables(
           effective_offset,
           kReflectedTemporalConstantsSize,
           snapshot->constants,
-          diagnostics != nullptr ? &diagnostics->persistent_read : nullptr);
+          read_diagnostics);
+  // Our own map only where the game holds no mapping of that memory (mapped_read.hpp, Dec 5 2026, review Fix 28:
+  // mapping memory twice is invalid Vulkan and our unmap would end the game's mapping).
+  if (!persistent_read && !dlss::mapped_read::GameHoldsNoMapping(read_diagnostics->detail)) {
+    return fail("game_mapping_does_not_cover");
+  }
   if (!persistent_read) {
     void* mapped = nullptr;
     if (diagnostics != nullptr) diagnostics->remap_attempted = true;
@@ -1052,6 +1067,63 @@ struct NativeTemporalFallbackGuard {
   void Disarm() noexcept { armed = false; }
 };
 
+inline void RememberMainTemporalOutput(std::uint64_t image) noexcept {
+  if (image == 0u) return;
+  for (const auto& known : main_temporal_output_images) {
+    if (known.load(std::memory_order_relaxed) == image) return;
+  }
+  const auto slot = main_temporal_output_next.fetch_add(1u, std::memory_order_relaxed)
+                    % static_cast<std::uint32_t>(main_temporal_output_images.size());
+  main_temporal_output_images[slot].store(image, std::memory_order_relaxed);
+}
+
+// A command buffer not learned yet whose TAA writes a known main-view output image: learned now. Reads the descriptor
+// set only (no b52 constants slot is consumed).
+[[nodiscard]] inline bool LearnMainTemporalCommandListByOutput(
+    reshade::api::command_list* cmd_list,
+    std::uint64_t native_command_list,
+    reshade::api::pipeline_layout temporal_pipeline_layout) {
+  if (cmd_list == nullptr || native_command_list == 0u) return false;
+  auto* device = cmd_list->get_device();
+  if (device == nullptr || device->get_api() != reshade::api::device_api::vulkan) return false;
+  dlss::embedded::CommandRecordingMetadata recording = {};
+  if (!dlss::embedded::GetCommandRecordingMetadata(native_command_list, &recording)) return false;
+  if (recording.pipeline_layout == 0u || recording.descriptor_set == 0u) return false;
+  if (temporal_pipeline_layout.handle != 0u && temporal_pipeline_layout.handle != recording.pipeline_layout) {
+    return false;
+  }
+  ResolvedBindings bindings = {};
+  if (!ResolveSparseBindings(device, reshade::api::descriptor_table{recording.descriptor_set}, &bindings)) {
+    return false;
+  }
+  const CapturedImage output = CaptureImage(device, bindings.storage[0u], kVkImageLayoutGeneral);
+  if (!output.valid || output.image == 0u) return false;
+  bool known = false;
+  for (const auto& image : main_temporal_output_images) {
+    if (image.load(std::memory_order_relaxed) == output.image) known = true;
+  }
+  if (!known) return false;
+  bool inserted = false;
+  std::size_t learned_count = 0u;
+  {
+    std::unique_lock lock(main_temporal_command_list_mutex);
+    inserted = main_temporal_command_lists.insert(native_command_list).second;
+    learned_count = main_temporal_command_lists.size();
+  }
+  if (inserted) {
+    main_temporal_learned_by_output.fetch_add(1u, std::memory_order_relaxed);
+    Log(
+        reshade::log::level::info,
+        std::format(
+            "learned main-view temporal command list 0x{:X} ({} total) from its output image 0x{:X} (this frame keeps "
+            "DLSS and the effects).",
+            native_command_list,
+            learned_count,
+            output.image));
+  }
+  return true;
+}
+
 inline void AfterNativeTemporalDispatch(
     renodx::utils::command_action::CommandContext<
         renodx::utils::command_action::DispatchArguments>& context,
@@ -1102,7 +1174,8 @@ inline void AfterNativeTemporalDispatch(
   // Resolve the rotating b52 constants slot only for a command list already
   // proven to feed the later scene composite. An auxiliary TAA callback must
   // not consume the one changed ring-buffer slot before the main-view callback.
-  if (!IsMainTemporalCommandList(native_command_list)) {
+  if (!IsMainTemporalCommandList(native_command_list)
+      && !LearnMainTemporalCommandListByOutput(context.cmd_list, native_command_list, temporal_pipeline_layout)) {
     if (runtime_status.load(std::memory_order_relaxed)
         != RuntimeStatus::kDlssActive) {
       runtime_status.store(
@@ -1170,6 +1243,7 @@ inline void AfterNativeTemporalDispatch(
             &constants_snapshot,
             &constants_diagnostics);
     snapshot_complete = required_images_complete && constants_captured;
+    if (storage[0u].valid) RememberMainTemporalOutput(storage[0u].image);
   }
 
   const auto slot_mask =
@@ -1488,6 +1562,36 @@ inline void AfterNativeTemporalDispatch(
             constants_snapshot.source_flags,
             descriptor_epoch,
             native_history_resources_available));
+    // SSGI groundwork: dump the raw projection-related constants once so the
+    // real camera projection can be decoded offline (the capture path does not
+    // otherwise expose it). Logged on the first three attempts only.
+    if (decoded_constants.has_value()) {
+      const auto& raw = decoded_constants->raw;
+      std::string matrix_text;
+      for (std::size_t m = 0u; m < raw.matrices.size(); ++m) {
+        matrix_text += std::format(" m{}=[", m);
+        for (std::size_t i = 0u; i < raw.matrices[m].size(); ++i) {
+          matrix_text += std::format(
+              "{}{:.6g}", i == 0u ? "" : ",",
+              std::bit_cast<float>(raw.matrices[m][i]));
+        }
+        matrix_text += "]";
+      }
+      Log(
+          reshade::log::level::info,
+          std::format(
+              "SSGI probe attempt={} proj_setup=({:.6g},{:.6g},{:.6g},{:.6g}) dejitter0=({:.6g},{:.6g},{:.6g},{:.6g}) dejitter1=({:.6g},{:.6g},{:.6g},{:.6g}) pixel_to_clip=({:.6g},{:.6g},{:.6g},{:.6g}) contour_depth={:.6g} min_exposure={:.6g} render={}x{} output={}x{}{}",
+              bridge_diagnostic_attempt,
+              raw.proj_setup.x, raw.proj_setup.y, raw.proj_setup.z, raw.proj_setup.w,
+              raw.dejitter0.x, raw.dejitter0.y, raw.dejitter0.z, raw.dejitter0.w,
+              raw.dejitter1.x, raw.dejitter1.y, raw.dejitter1.z, raw.dejitter1.w,
+              raw.pixel_to_clip.x, raw.pixel_to_clip.y, raw.pixel_to_clip.z, raw.pixel_to_clip.w,
+              raw.contour_depth,
+              raw.min_exposure,
+              inputs.render_width, inputs.render_height,
+              inputs.output_width, inputs.output_height,
+              matrix_text));
+    }
   }
 
   if constexpr (kStopBeforeBridgeEvaluateForDiagnostic) {
@@ -1520,6 +1624,25 @@ inline void AfterNativeTemporalDispatch(
       mode,
       inputs,
       evaluation_diagnostics ? &*evaluation_diagnostics : nullptr);
+  // Every reset DLSS / FSR made on its own (Dec 5 2026, author: "what are the required resets and how can we stop them
+  // from happening in the middle of play"): logged with its reason, at most 30 lines per session, so one in the middle
+  // of play can be found. Not in menus (no DLSS frame there).
+  if (evaluation.output_valid && evaluation.required_reset != 0u) {
+    static std::atomic_uint32_t required_logged = 0u;
+    static std::atomic_uint32_t required_count = 0u;
+    const std::uint32_t count = required_count.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (required_logged.fetch_add(1u, std::memory_order_relaxed) < 30u) {
+      const std::string why =
+          evaluation.required_reset == 1u   ? std::string("it started (first frame)")
+          : evaluation.required_reset == 2u ? std::string("its settings changed (rebuilt)")
+                                            : std::format("the frame(s) before could not use it ({})",
+                                                          dlss_policy::FallbackReasonName(evaluation.skipped_reason));
+      Log(evaluation.required_reset == 1u ? reshade::log::level::info : reshade::log::level::warning,
+          std::format("required reset #{}: the upscaler reset its own history because {} (render {}x{}, output {}x{}).",
+                      count, why, inputs.render_width, inputs.render_height, inputs.output_width,
+                      inputs.output_height));
+    }
+  }
   if (evaluation_diagnostics) {
     const auto& diagnostics = *evaluation_diagnostics;
     Log(
@@ -1738,6 +1861,15 @@ inline void Use(DWORD fdw_reason) {
               .command_types =
                   renodx::utils::command_action::COMMAND_TYPE_DISPATCH,
           });
+#ifdef DETROIT_UPSCALER_FSR
+      renodx::utils::command_action::Register(
+          kTemporalDispatchCallback,
+          {
+              .shader_hash = supported_build::kTemporalAaUpscaleShaderCrc,
+              .command_types =
+                  renodx::utils::command_action::COMMAND_TYPE_DISPATCH,
+          });
+#endif
       reshade::register_event<reshade::addon_event::destroy_command_list>(
           OnDestroyTemporalCommandList);
       reshade::register_event<reshade::addon_event::reset_command_list>(

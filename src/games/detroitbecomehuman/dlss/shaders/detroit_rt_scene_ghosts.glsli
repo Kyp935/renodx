@@ -1,0 +1,150 @@
+// Detroit RT reflections (research only; DETROIT_RT_POC, RtPoc=4): ghost scenery, shared by the
+// scene's instance pass (detroit_rt_scene_instances) and the ghost passes
+// (detroit_rt_scene_ghost_clear / detroit_rt_scene_ghost_append).
+//
+// The game only draws what the camera sees, and the scene is built from its draws: looking down at a
+// floor leaves out the ceiling, lights and walls (Dec 1, memory test 1: ~170 instances instead of
+// 1,500-2,200), so reflection rays find nothing there. Ghosts keep static objects in the scene after
+// they leave the view: every placed static instance stores its world matrix here (keyed by its mesh,
+// that mesh's generation and its position); each frame, the entries not placed this frame, seen at
+// that spot in at least min_stable fills (moving "static" objects such as cars never are) and
+// placed within the last `lifetime` fills, go into the free instance slots with this frame's view.
+// The alive table (written by the CPU, rt_poc.cpp) must still list the mesh with the same generation:
+// a mesh being dropped is marked dead first and destroyed only several fills later, once no frame
+// that could have used it is still running.
+//
+// SPDX-License-Identifier: MIT
+
+// Must match rt_poc.cpp kGhostCells. 16384 until the Dec 1 off-screen work: at ~4,000 ghosts the table
+// started turning placed objects away (1-49 per 5 s), and it fills further the longer one plays.
+const uint kGhostCells = 32768u;
+const uint kGhostIds = 16384u;      // mesh ids with an alive-table entry (rt_poc.cpp kGhostIds)
+const uint kGhostProbes = 8u;
+const float kGhostPositionStep = 0.02;  // m: an object is the same ghost while within this
+
+// The frame's camera and ghost settings (per scene slot, written by the CPU when the game submits).
+layout(set = 2, binding = 5, std430) readonly buffer RtSceneFrame {
+  mat4 inv_view;     // view -> world (the RT pass's world, anchored to the game's camera)
+  mat4 view;         // world -> view
+  uint fill;         // the CPU's fill number (rt_poc.cpp Scene::fill_serial)
+  uint ghosts_on;    // 0: no ghosts this frame (setting off, or no camera); bit 0: ghosts;
+                     // bit 1: frozen (ghosts stay, nothing new is stored; unused); bit 2: the F10
+                     // test: an entry whose object is placed this frame is still appended (as before);
+                     // bit 3: this frame's camera disagreed with the game's (Dec 1 test 6): no entry
+                     // is stored or refreshed, the duplicate check widens by camera_off_*;
+                     // bit 6 (Dec 4 2026 night): the append pass's wide check (a remembered copy a
+                     // few cm off an object on screen is that object; ghost_append)
+  uint lifetime;     // fills a ghost is kept after its object was last placed
+  uint min_stable;   // fills the object must have been seen at that spot
+  uint placeholder_lo;  // the never-destroyed placeholder structure (0 until it is built: no ghosts
+  uint placeholder_hi;  // then; inactive instances use reference 0 since Dec 1, see the clear pass)
+  float camera_off_move;  // bit 3 frames: how far the camera may be off (metres) ...
+  float camera_off_turn;  // ... and turned (radians); 0 otherwise
+  uint ghost_budget;      // ghosts kept by importance (detroit_rt_scene_ghost_budget; 0 = no budget)
+  float ghost_reach;      // m: ghosts whose nearest point is further from the camera are left out (0 = all)
+  uint frame_pad1;
+  uint frame_pad2;
+} rt_frame;
+
+struct RtGhost {
+  vec4 row0;  // world matrix rows (object -> world)
+  vec4 row1;
+  vec4 row2;
+  uint key;        // 0 = empty
+  uint id_stable;  // low 24 bits: mesh id; high 8 bits: fills seen at this spot (capped at 255)
+  uint gen;        // the mesh's generation when placed
+  uint last_fill;  // the last fill that placed it
+};
+struct RtSpot {  // same-spot copies: a remembered object's spot and the newest fill that placed one there
+  uint key;     // 0 = empty
+  uint newest;
+};
+layout(set = 2, binding = 6, std430) buffer RtGhostState {
+  // Eight counters of this frame (copied to the CPU, then cleared, at each SSR pass; rt_poc.cpp
+  // kGhostCounterBytes). 32 bytes, so the entries stay 16-byte aligned.
+  uint ghost_count;     // ghosts appended
+  uint ghost_dups;      // entries not appended because their object is placed this frame (append pass)
+  uint ghost_claims;    // new entries claimed (instance pass): an object seen at a new spot
+  uint ghost_shift_um;  // the largest move (micrometres) of an object's stored origin against the
+                        // previous fill's: with the right camera a static object does not move
+  uint ghost_store_failed;  // placed static objects that found no cell (the table is crowded there)
+  uint ghost_adopted;       // ... whose older entry was kept as theirs instead (adopt, matrix refreshed)
+  uint ghost_lost;          // remembered entries skipped because their mesh was dropped or rebuilt
+  uint ghost_singular;      // placed objects with a non-invertible (e.g. zero-scale) matrix: left inactive
+  RtGhost ghosts[kGhostCells];
+  uint placed_fill[kGhostIds];  // per mesh id: the last fill that placed it as a static instance
+  // Ghost budget (Dec 1, after URTI's geometry budget: "only the most important (apparent size) enter
+  // ..., with a 30 % bonus for those already in (no back and forth)"; apparent size = box / distance).
+  // Per mesh id the largest distance of a vertex from the object's origin (object space; written by
+  // detroit_rt_scene_bounds when the mesh is built; 0 = not measured: always kept). Not cleared with
+  // the table (rt_poc.cpp RecordReflectionScene).
+  float ghost_radius[kGhostIds];
+  uint ghost_in_budget[kGhostCells / 32u];  // per entry: appended in the last frame (the 30 % bonus)
+  uint ghost_hist[128];   // ghosts by importance bucket, per fill parity (64 + 64)
+  uint ghost_budget_threshold;  // buckets below this were left out this frame (budget pass)
+  uint ghost_budget_total;      // ghosts that wanted in last frame
+  uint ghost_budget_pad0;
+  uint ghost_budget_pad1;
+  // Same-spot copies (Dec 1, after the cost-limit test: every remembered object cost +19.6 ms in the
+  // penthouse, the ~400 most important +6.6 ms; LOD copies were suspected since the "near-start ghost
+  // hits" and the off-screen review, never measured). Per fill parity (rt_frame.fill & 1): the spots of
+  // this fill's placed static objects (detroit_rt_scene_instances), and the spots of the remembered
+  // objects with the newest fill that placed one there (ghost append; read by the next fill). Cleared by
+  // the budget pass: the placed half a fill ahead, the remembered half before this fill's append.
+  uint spot_placed[2u * 16384u];
+  RtSpot spot_ghost[2u * 32768u];
+  // Per mesh id its object-space box: centre (xyz), half diagonal (w; 0 = not measured: never a copy).
+  // Written by detroit_rt_scene_bounds with the radius; not cleared with the table (rt_poc.cpp
+  // kGhostBoxOffset).
+  vec4 ghost_box[kGhostIds];
+} rt_ghost_state;
+
+// The importance bucket of a ghost (higher = more important): half-octave steps of radius / distance.
+const uint kGhostBuckets = 64u;
+uint GhostBucket(float importance) {
+  return uint(clamp(int(floor(log2(max(importance, 1.0e-30)) * 2.0)) + 40, 0, int(kGhostBuckets) - 1));
+}
+
+// Per mesh id: x/y structure address, z generation, w bit 0 = alive and usable as a ghost.
+layout(set = 2, binding = 7, std430) readonly buffer RtAlive { uvec4 rt_alive[]; };
+
+uint GhostHash(uint x) {  // lowbias32
+  x ^= x >> 16u;
+  x *= 0x7feb352du;
+  x ^= x >> 15u;
+  x *= 0x846ca68bu;
+  x ^= x >> 16u;
+  return x;
+}
+
+// A spot (since the box, Dec 1): the object's origin on the ghost grid (2 cm), the centre of its mesh's box
+// in the world on a 5 cm grid, and the box's size (half diagonal x scale) in 1/8-octave steps (~9 %).
+// Another level of detail of an object has its origin and (nearly) its box. The first try (origin and
+// radius only) also matched different parts of one model around a shared origin, e.g. the walls of a
+// room around its centre (copies test, Dec 1: ~90 % of the hallway's remembered objects); their boxes
+// lie apart.
+const uint kSpotPlacedCells = 16384u;
+const uint kSpotGhostCells = 32768u;
+const uint kSpotProbes = 8u;
+const uint kSpotCopyFills = 8u;  // a remembered copy is "older" when the other was placed this much later
+const float kSpotBoxStep = 0.05;  // m: grid of the box centre
+
+int SpotSizeStep(float size) {
+  return int(floor(log2(max(size, 1.0e-4)) * 8.0));
+}
+
+uint SpotHash(vec3 origin, vec3 box_centre, int size_step, uint kind) {
+  const ivec3 cell = ivec3(floor(origin / kGhostPositionStep + 0.5));
+  const ivec3 box_cell = ivec3(floor(box_centre / kSpotBoxStep + 0.5));
+  uint h = GhostHash(uint(cell.x) * 0x9E3779B9u ^ kind);
+  h = GhostHash(h ^ uint(cell.y));
+  h = GhostHash(h ^ uint(cell.z));
+  h = GhostHash(h ^ uint(box_cell.x));
+  h = GhostHash(h ^ uint(box_cell.y));
+  h = GhostHash(h ^ uint(box_cell.z));
+  return GhostHash(h ^ uint(size_step));
+}
+
+uint SpotKey(uint h) {
+  return GhostHash(h ^ 0x632BE59Bu) | 1u;
+}

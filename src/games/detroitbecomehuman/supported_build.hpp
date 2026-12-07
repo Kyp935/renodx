@@ -52,10 +52,19 @@ inline constexpr std::array<std::uint8_t, 32u> kExecutableSha256 = {
 };
 
 inline constexpr std::uint32_t kTemporalAaShaderCrc = 0xB5506A45u;
+// Same TAA pass, permutation Detroit uses when Resolution Scaling is below
+// 100% (renders at reduced extent, writes b16 at output extent). Identified on
+// the Epic build by comparing the compute dispatch order at 100% and 70%.
+inline constexpr std::uint32_t kTemporalAaUpscaleShaderCrc = 0x114B112Cu;
 inline constexpr std::uint32_t kObservedTemporalAaModuleSize = 37'236u;
 
 inline constexpr std::uint32_t kMotionBlurShaderCrc = 0xC03380A0u;
 inline constexpr std::uint32_t kObservedMotionBlurModuleSize = 9'112u;
+// The two motion-blur passes that read the raw motion vectors before the final pass
+// (Epic dump, Dec 3 2026): the half-resolution prepare and the 32x32 tile maximum.
+// Replaced only to apply Even Motion Blur (effects/motion_blur_even.h).
+inline constexpr std::uint32_t kMotionBlurPrepareShaderCrc = 0x1AD796FEu;
+inline constexpr std::uint32_t kMotionBlurTilesShaderCrc = 0x72A4817Au;
 
 inline constexpr std::uint32_t kDofSplitShaderCrc = 0xE9907978u;
 inline constexpr std::uint32_t kDofGatherShaderCrc = 0x747E19D2u;

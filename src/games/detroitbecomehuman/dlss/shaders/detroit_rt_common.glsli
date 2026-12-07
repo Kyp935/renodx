@@ -1,0 +1,827 @@
+// Detroit RT reflections (research only; DETROIT_RT_POC builds, RtPoc=4): declarations shared by the
+// RT reflection pass (detroit_rt_reflect.glsli) and its colour memory fill
+// (detroit_rt_memory_fill.comp.vk.glsl). The including file enables GL_EXT_ray_query,
+// GL_KHR_shader_subgroup_basic and GL_KHR_shader_subgroup_arithmetic.
+//
+// Sets: 0 = the game's SSR set (its constants and images), 1 = the runtime's set (parameters,
+// denoiser guide), 2 = the scene (rt_poc.cpp: top level, jobs, instances, colour memory, counters).
+//
+// SPDX-License-Identifier: MIT
+
+struct sCB {
+  mat4 _mProjection[2];
+  mat4 _mPrevProjection[2];
+  mat4 _mInvProjection[2];
+  mat4 _mInvPrevProjection[2];
+  mat4 _mVsPosToPrevVsPos[2];
+  mat4 _mVsPosToPrevCsPos[2];
+  vec4 _vProjSetup;
+  vec4 _vInputViewportScaleBias;
+  vec2 _vInputViewportInvScale;
+  ivec2 _iInputViewportOrigin;
+  ivec2 _iInputViewportSize;
+  vec2 _fInputTexelSize;
+  uvec2 _uiOutputViewportSize;
+  vec2 _fOutputViewportInverseSize;
+  float _fNearPlaneZ;
+  float _fMaxDistance;
+  int _iEnableSSR;
+  float _fPowSSRRoughness;
+  float _fMinExposure;
+  int _iFrameIndex;
+  ivec2 _iMousePos;
+  ivec4 _iScaleNeo4k;
+  float _fFarPlaneZ;
+  int _iTopFringe;
+  int _iTopFringeTransitionDist;
+  float _fInvTopFringeTransitionDist;
+  int _iSideFringe;
+  int _iSideFringeTransitionDist;
+  float _fInvSideFringeTransitionDist;
+  int _iVisualizeFringe;
+  int _iHandleMotion;
+  int _iDisplaySSROnly;
+  int _iDisplaySSRAlpha;
+  float _fBlurFactor;
+  int _iAllowOriginJitter;
+  int _iAllowGGXJitter;
+  float _fBlendReflectedScreenTop_Scale;
+  float _fBlendReflectedScreenTop_Bias;
+  float _fHaltonX_GGX;
+  float _fHaltonY_GGX;
+  float _fHaltonX_JitterStart;
+  int _iCheckerBoarded;
+  float _fUpscalingFactor;
+  float _fUpscalingInvFactor;
+  uint _uEyeIndex;
+  float _fRaySizeFactor;
+  float _fCoderTest0;
+  float _fCoderTest1;
+  float _fCoderTest2;
+  float _fCoderTest3;
+};
+
+layout(set = 0, binding = 52, std140) uniform stc_CONSTANT_BUFFER_BLOCK_0 {
+  sCB CB0;
+} cbuf;
+
+layout(set = 0, binding = 0) uniform sampler2D ColorSampler;
+layout(set = 0, binding = 1) uniform usampler2D NormalSSRSampler;
+layout(set = 0, binding = 2) uniform sampler2D DepthSampler;
+layout(set = 0, binding = 3) uniform sampler2D SpecularColor;
+layout(set = 0, binding = 5) uniform sampler3D BlueNoiseMultiRaysGGXSampler;
+layout(set = 0, binding = 10) uniform sampler2D BaseMotionVectors;
+layout(set = 0, binding = 16, rgba16f) uniform writeonly image2D ReflectedColor;
+layout(set = 0, binding = 17, rg16f) uniform writeonly image2D ReflectionMotionVectorTex;
+
+// The pass's parameters. Same layout as sssr::Constants (sssr_state.hpp, std140, 240 bytes), filled by
+// the RT pass (sssr_runtime.cpp RecordRt) with the RT settings; only these fields are read.
+layout(set = 1, binding = 3, std140) uniform RtParams {
+  vec4 trace;        // z: rays per pixel (2-16); w: debug view (1 alpha, 3 why map, 4 hit position)
+  vec4 extra;        // y: reflection intensity; w: reflect surfaces the game did not flag (0/1)
+  mat4 inv_view;     // view -> world space (the game's world while anchored), for the memory and the guide
+  mat4 view;         // world -> view space (unused)
+  vec4 cache;        // colour memory: x look-ups (bit 0 the reflection trace, bit 1 RT GI; Dec 4 2026), y fill
+                     // (0/1), z max age (records) for static hits,
+                     // w this record's number
+  vec4 cache2;       // colour memory: xy this record's fill offset (0-3), z max age for moving-mesh hits,
+                     // w lookup jitter (0/1)
+  vec4 prev_centre;  // x: sharp memory lookups (finer cells first; 0 = the Dec 1 order); y: look past
+                     // moving meshes the trace cannot colour (0 = they leave a hole); z: old cells (1:
+                     // look up one level coarser only = the 3 cm cells before Dec 1); w: object colours
+  vec4 denoise;      // x: write the denoiser guide (0/1); y-w: denoiser only
+  vec4 denoise2;     // x: guide normals in world space (1) or view space (0); y-w: denoiser only
+} sp;
+
+// Colour memory look-ups (Dec 4 2026, author: "all features need to run independent of each other"): the reflection
+// trace follows its "Colour Memory" option (sp.cache.x bit 0), RT GI looks up whenever it runs (bit 1), so turning
+// a reflections option off no longer takes RT GI's colours away. detroit_rt_gi sets g_memory_for_gi.
+bool g_memory_for_gi = false;
+bool MemoryLookupsOn() {
+  const uint bits = uint(max(sp.cache.x, 0.0) + 0.5);
+  return (bits & (g_memory_for_gi ? 2u : 1u)) != 0u;
+}
+
+// Reflection denoiser guide (AMD FidelityFX Reflection Denoiser port, run at the game's SSR temporal
+// pass): normal + roughness, and linear depth (0 = no reflecting surface).
+layout(set = 1, binding = 9, rgba16f) uniform writeonly image2D DenoiseGuide;
+layout(set = 1, binding = 10, r32f) uniform writeonly image2D DenoiseDepth;
+
+// The scene, in the game's view space (the instances use the game's _mModelView).
+layout(set = 2, binding = 0) uniform accelerationStructureEXT RtScene;
+// The scene's job header (rt_poc.cpp): word 2 is the ray mask (F6 probe: 0xFF all, 0x01 static meshes,
+// 0x02 moving meshes, 0x00 nothing); word 3 bit 1 = "aim everything" (RtPocAimDebug=1).
+layout(set = 2, binding = 1, std430) readonly buffer RtJobs {
+  uint job_count;
+  uint capacity;
+  uint ray_mask;
+  uint flags;
+  uvec4 entries[];  // per placed instance (= job index): x/y matrix address, z instance, w flags
+                    // (bit 31: static mesh, bits 0-23 its mesh id; moving meshes, Dec 4 2026 night: bits 24-26
+                    // what this frame did to its structure, 1 first built, 2 another object's positions,
+                    // 3 refit or rebuilt, 4 nothing)
+} rt_jobs;
+// The scene's instances (written by detroit_rt_scene_instances): the mask byte tells moving meshes
+// (0x02: characters, cloth) from static ones (0x01).
+struct RtInstance {
+  vec4 row0;
+  vec4 row1;
+  vec4 row2;
+  uint custom_index_and_mask;
+  uint sbt_offset_and_flags;
+  uint reference_low;
+  uint reference_high;
+};
+layout(set = 2, binding = 2, std430) readonly buffer RtInstances { RtInstance rt_instances[]; };
+
+// ---- Colour memory --------------------------------------------------------------------------------
+// A world-space hash grid of the colours surfaces had on screen (filled by
+// detroit_rt_memory_fill from the game's SSR input colour), looked up where a reflection ray hits
+// something the screen does not show. Cells are kMemoryBaseCell wide within 2 m of the camera and
+// twice as wide per doubling of the distance. Each cell: a key (0 = empty), colour (half floats),
+// the surface's normal (8+8-bit octahedral) and the record number it was last written.
+// kMemoryCells must match rt_poc.cpp (kMemoryCells; the buffer is kMemoryCells * 16 bytes).
+// Dec 1 (research: SHaRC's baseline is 2^22 entries, URTI uses 2^23): 2^22 cells (64 MB) and a 1.5 cm
+// base cell (3 cm and 2^20 before: a cell spanned ~17-34 reflection pixels, so thin lights became wide
+// smears). The fill writes each sample at its level AND the next coarser one (the old cell size), so
+// walking away still finds data and the F7 "old cells" shot can show the old look.
+const uint kMemoryCells = 1u << 22u;
+const uint kMemoryProbes = 8u;          // linear probing
+const float kMemoryBaseCell = 0.015;    // m
+const int kMemoryMaxLevel = 11;
+struct RtMemoryCell {
+  uint key;
+  uint rg;        // packHalf2x16(r, g)
+  uint b_normal;  // low 16: half b; high 16: octahedral normal (8 + 8 bits)
+  uint stamp;     // low 24 bits: record of the last write (MemoryAge); high 8: frames averaged so far
+};
+// SHaRC's scheme (source check, Dec 1: NVIDIA SHaRC SharcCommon.h accumulates every sample of a frame
+// with atomic adds, then a resolve pass blends that frame's mean into the cell, weighted over up to
+// N frames). Until then each sample moved the cell a quarter of the way, so a cell spanning a light's
+// edge swung with whichever pixels the fill happened to visit. The second half of the buffer holds
+// this frame's sums per cell: r, g, b as float bits, w the sample count (detroit_rt_memory_resolve
+// reads and clears them after the fill). 2 x 2^22 x 16 bytes = 128 MiB, Vulkan's guaranteed
+// maxStorageBufferRange.
+layout(set = 2, binding = 3, std430) buffer RtMemory {
+  RtMemoryCell rt_memory[kMemoryCells];
+  uint rt_memory_accum[];  // 4 per cell
+};
+// sp.extra.z bits (sssr_runtime.cpp RecordRt): 1 = the fill accumulates and the resolve averages
+// (RtPocMemoryAverage); 2 = a cell's other side has its own key (RtPocMemorySides); bits 2-7 = the
+// trace ignores hits closer than this many cm to a ray's start (RtPocNearIgnoreCm, URTI v56).
+const uint kMemoryFlagAverage = 1u;
+const uint kMemoryFlagSides = 2u;
+// Per cell and frame, at most this many fill samples add their colour (detroit_rt_memory_fill,
+// detroit_rt_memory_resolve; Dec 1 review S3/R6).
+const uint kMemoryMaxSamplesPerFrame = 64u;
+
+// Age in records of a stamp (24-bit record numbers: wraps after ~6 days of play at 30 fps).
+uint MemoryAge(uint record, uint stamp) { return (record - stamp) & 0xFFFFFFu; }
+uint MemoryStamp(uint record, uint frames) { return (record & 0xFFFFFFu) | (min(frames, 255u) << 24u); }
+// Counters (cumulative, read by the CPU every 5 s): 0 new cells, 1 updated cells, 2 samples skipped
+// on moving objects, 3 samples without room, 4 hits looked up, 5 found, 6 memory gave most of
+// the colour, 7 found but facing away.
+// Words 8 on: THIS FRAME's trace counters (the one-frame pop finder; rt_poc.cpp kFrameStatsWords).
+// Copied to the CPU and cleared at each SSR pass (RecordReflectionScene), which then writes the
+// pass's number into word 8 + 0. Relative to kRtFrameStats: 1 traced pixels; 2-7 the first ray's
+// outcome (screen, borrowed, memory, aimed cubemap, hit without colour, nothing within reach);
+// 8 first rays that hit a ghost, 9 ... within 2 cm of their start; 10 first rays that ended on a
+// moving mesh (character, cloth); 11 first rays traced again past a character; 12-27 alpha x 255
+// per screen tile (4 x 4, row major from the top left of the output); 28-43 brightness
+// (luminance x alpha, capped at 16) x 64 per tile; 44 first rays coloured by the object colour
+// (reason 47); 45 first rays that stepped through a see-through hit; 46 first rays held to the
+// highlight cap (source check, Dec 1); 47 remembered objects the ghost budget left out this frame
+// (detroit_rt_scene_ghost_append); 48 first rays coloured by surface colours (reason 48); 49 ghost
+// entries waiting to be remembered (seen in fewer than min_stable fills, placed in the last 64; ghost
+// append); 50 surface colours written by the fill's camera rays; 51 fill camera rays without a hit
+// within +-2 % (the screen shows something the scene lacks); 52 first rays coloured by the sky and
+// distance map (reason 49); 53 remembered objects left out as out of reach (ghost append); 54 remembered
+// objects at the spot and size of a placed one of another mesh, 55 ... of a remembered one placed later
+// (same-spot copies, ghost append); 56 traced pixels the RT specular occlusion dimmed (Dec 2), 57 the share of
+// their reflection lobe it took, x 255, summed; 58-65 the RT GI probe's diffuse rays (Dec 2, detroit_rt_reflect
+// GiProbe): 58 coloured by the screen, 59 the colour memory, 60 object / surface colours, 61 the sky and distance
+// map, 62 another source, 63 hit without colour, 64 nothing within reach, 65 probe rays; 66-70 RT GI (Dec 2,
+// detroit_rt_gi): 66 samples, 67 coloured rays, 68 rays hitting something without colour, 69 rays finding
+// nothing (or the sky), 70 rays held to the light-source cap; 71-77 RT GI normals (Dec 2): 71 samples with the
+// game's flagged normal, 72 with its unflagged normal (pixel has a specular colour), 73 with the depth-built one,
+// 74 / 75 flagged samples compared with / agreeing (45 deg) with the depth-built normal, 76 / 77 the same unflagged;
+// 78 memory fill samples left out as mostly reflection (Dec 4 2026, MostlyReflection); 79 first rays whose hit is
+// marked mostly reflection (Dec 4 2026, SurfaceColourFind's mirror: left to the game's cubemap); 80-83 memory fill
+// pixels on static surfaces by their motion this frame, in the denoiser's pixels (Dec 4 2026, for reprojection rule 5's
+// cut-off: idle sway against turning): under 0.25, 0.25-1, 1-4, 4 and more. 84-211 per screen tile (Dec 4 2026, the
+// one-frame pop by Connor's leg; the shares above are the whole screen's), 12 words from 84 + 12 x tile (tiles as in 12-27):
+// 0 traced pixels, 1 first ray coloured by the screen, 2 by the colour memory, 3 hit without colour or nothing within
+// reach, 4 ended on a moving mesh; 5-7 the brightness (as 28-43) of the pixels whose first ray took the screen, the
+// memory, ended on a moving mesh; 8 (Dec 4 2026 night, the frozen-camera pops) the game's own image under the traced
+// pixels (luminance of the screen colour at the pixel itself, capped at 16, x 64); 9 first rays whose hit the depth
+// check called hidden (something else in front on the screen); 10 first rays that hit a ghost (remembered scenery);
+// 11 first rays coloured by the object or surface colours or the sky and distance map (reasons 47-49); 12-14 (Dec 4
+// 2026 night, the every-fourth-frame pops while walking: a moving mesh's share jumps for one frame) first rays that
+// ended on a moving mesh whose structure, this frame, was 12 first built (its positions may predate the game's
+// skinning), 13 refit or rebuilt with another object's positions, 14 not updated (it kept earlier positions; job flag
+// bits 24-26, rt_poc.cpp FillScene). 324: the colour pyramid's smallest level's luminance x 4096 (the highlight cap's
+// base; the largest of the frame's pixels). 325-327 (Dec 4 2026 night, the ghost append's wide check: remembered
+// copies a few cm off an object on screen): 325 entries tied to a placed object of their mesh by the wide check, 326
+// the largest gap among them (mm, max), 327 remembered objects appended with a placed one of their mesh, turned the
+// same way, within 50 cm. (Stride 12 and word 276 until the moving split.)
+const uint kRtFrameStats = 8u;
+const uint kRtFrameTileWords = 84u;
+const uint kRtFrameTileStride = 15u;
+const uint kRtFramePyramidWord = 324u;
+const uint kRtFrameStatsWords = 328u;
+// sp.extra.z bit 8: surface colours (inject in the fill, look up in the trace; RtPocSurfaceColour).
+const uint kSurfaceFlag = 256u;
+
+// Object colours (Dec 1, from URTI's per-object colours): per static mesh id, a running average of the
+// colour its on-screen hits showed. A hidden / off-screen hit the colour memory cannot colour takes it
+// (why map brown) instead of leaving the game's cubemap. x: packHalf2x16(r, g); y: low 16 half b, high
+// 16 samples (capped); z: record of the last update; w: the mesh's generation (rt_alive_ids[id].z) when
+// it was learned: a reused mesh id never shows an old object's colour. kGhostIds entries (rt_poc.cpp).
+// After them (same buffer, Dec 1 off-screen work): surface colours. URTI (docs/JOURNAL.md v69/v70): "one
+// pixel per 4x4 block per frame ..., a ray from the camera to the triangle seen", the colour "kept per
+// triangle", then "an entry covers eight consecutive triangles", neighbouring entries of the same
+// object as fallback. Injection as Kickstart RT's (Injection_rt.hlsli): the camera ray towards the
+// depth-rebuilt point accepts a hit within +-2 % of its distance; the first write overwrites, later
+// ones move the colour by 2 / (1 + window) (an exponential average). Entry: x key (mesh id << 18 |
+// triangle group), y the colour (PackRgb9e5; packHalf2x16 r, g until Dec 4 2026), z bit 0 has a colour,
+// bits 1-14 the mirror score, bit 15 marked mostly reflection (Dec 4 2026, SurfaceColourInject), bits 16-31
+// record of the last write, w the mesh's generation (a reused id never shows an old colour).
+const uint kObjectColourIds = 16384u;  // rt_poc.cpp kGhostIds
+const uint kSurfaceEntries = 1u << 20u;
+const uint kSurfaceProbes = 8u;
+// Then the sky and distance map (Dec 1 off-screen work). URTI (docs/JOURNAL.md v84): "Sky and distance map
+// (512 x 512 octahedral, per world direction): a ray that hits nothing takes its colour there; directions
+// never seen fill in from their neighbours". URTI gives no learning rule, so ours: only pixels showing the
+// sky or something over kDistanceMapFar away teach it (one pixel per 4x4 block per frame, in the memory
+// fill), first write overwrites, then an exponential average; a texel older than kDistanceMapMaxAge
+// records is not used (indoors an old outdoor sky must not show). "Fill in from neighbours": a second,
+// 64 x 64 map learned at the same time is read where the 512 x 512 one has nothing. Texel: x
+// packHalf2x16(r, g), y packHalf2x16(b, 0), z record of the last write, w 1 = written.
+// Then (Dec 4 2026, the elevator ceiling and hallway flicker) this frame's sums for the object and surface colours,
+// as the memory cells' (rt_memory_accum, after NVIDIA SHaRC): 4 words per object id, then 4 per surface entry;
+// r, g, b as float bits, then the samples taken (surface entries: bits 0-23, and bits 24-31 those of the first
+// kMemoryMaxSamplesPerFrame that were mostly reflection). detroit_rt_memory_resolve reads and clears them.
+const uint kDistanceMapSize = 512u;
+const uint kDistanceMapCoarse = 64u;
+const uint kDistanceMapTexels = kDistanceMapSize * kDistanceMapSize + kDistanceMapCoarse * kDistanceMapCoarse;
+layout(set = 2, binding = 8, std430) buffer RtObjectColour {
+  uvec4 rt_object_colour[kObjectColourIds];
+  uvec4 rt_surface_colour[kSurfaceEntries];
+  uvec4 rt_distance_map[kDistanceMapTexels];  // kDistanceMapSize^2, then kDistanceMapCoarse^2
+  uint rt_colour_accum[];                     // 4 per object id, then 4 per surface entry
+};
+// sp.extra.z bit 19 (Dec 4 2026, rt_poc ReflectionColourAverage): the object and surface colours add this frame's
+// samples to rt_colour_accum and detroit_rt_memory_resolve averages them (it runs this frame). Without it each
+// sample writes its entry directly (the last writer of a frame wins: one bright lamp pixel could pull a whole
+// triangle group's colour up for a few frames, which flickered).
+const uint kColourAverageFlag = 524288u;
+const uint kSurfaceAccumBase = 4u * kObjectColourIds;  // the surface entries' sums, in rt_colour_accum words
+
+bool ColourAverageOn() { return (uint(sp.extra.z + 0.5) & kColourAverageFlag) != 0u; }
+
+// Adds v to a float sum in rt_colour_accum (a compare-and-swap loop, as MemoryAccumAdd). At most
+// kMemoryMaxSamplesPerFrame threads add to one entry per frame, so 64 tries always land.
+void ColourAccumAdd(uint index, float v) {
+  uint expected = rt_colour_accum[index];
+  for (int attempt = 0; attempt < 64; ++attempt) {
+    const uint desired = floatBitsToUint(uintBitsToFloat(expected) + v);
+    const uint seen = atomicCompSwap(rt_colour_accum[index], expected, desired);
+    if (seen == expected) return;
+    expected = seen;
+  }
+}
+// The ghost alive table (detroit_rt_scene_ghosts.glsli binding 7): z = the mesh's generation.
+layout(set = 2, binding = 7, std430) readonly buffer RtAliveIds { uvec4 rt_alive_ids[]; };
+layout(set = 2, binding = 4, std430) buffer RtMemoryStats { uint rt_memory_stats[kRtFrameStats + kRtFrameStatsWords]; };
+
+#define CB cbuf.CB0
+
+const uint kFlagMask = 0xC0000000u;
+
+// ---- Normal decode (30-bit stereographic, as written by the game) ----------
+vec3 DecodeNormal(uint word) {
+  const vec3 v = vec3(
+      vec2(float((word >> 0u) & 32767u) * 3.0518509447574615478515625e-05,
+           float((word >> 15u) & 32767u) * 3.0518509447574615478515625e-05)
+              * 3.55539989471435546875
+          - 1.777699947357177734375,
+      1.0);
+  const float k = 2.0 / dot(v, v);
+  return vec3(v.xy * k, k - 1.0);
+}
+
+uint SelectNormalWord(uvec4 g) {
+  if ((g.w & kFlagMask) != 0u) return g.w;
+  if ((g.x & kFlagMask) != 0u) return g.x;
+  if ((g.y & kFlagMask) != 0u) return g.y;
+  return g.z;
+}
+
+// An unflagged pixel's own normal word, in the same order (0 = none written; Dec 2 2026).
+uint UnflaggedNormalWord(uvec4 g) {
+  if (g.w != 0u) return g.w;
+  if (g.x != 0u) return g.x;
+  if (g.y != 0u) return g.y;
+  return g.z;
+}
+
+// View-space position of a pixel (P = view_ray / depth). Returns false for sky.
+bool ViewPositionAt(ivec2 p, out vec3 position) {
+  const ivec2 size = ivec2(CB._uiOutputViewportSize);
+  p = clamp(p, ivec2(0), size - 1);
+  const float d = texelFetch(DepthSampler, p, 0).x;
+  position = vec3(0.0);
+  if (d <= 0.0) return false;
+  const vec2 uv = vec2(p) * CB._fOutputViewportInverseSize;
+  const vec3 view_ray = (CB._mInvProjection[CB._uEyeIndex] * vec4(uv * 2.0 - 1.0, 0.0, 1.0)).xyz;
+  position = view_ray * (1.0 / d);
+  return true;
+}
+
+// Normal rebuilt from depth (pixels without a game normal). Uses, per axis, the neighbour with the
+// smaller depth step so silhouettes do not bend it, and faces the camera. Returns false where it
+// cannot be built (sky or missing neighbours).
+bool RebuiltViewNormal(ivec2 p, out vec3 normal) {
+  normal = vec3(0.0, 0.0, 1.0);
+  vec3 c, l, r, u, d;
+  if (!ViewPositionAt(p, c)) return false;
+  if (!ViewPositionAt(p + ivec2(-1, 0), l)) l = c;
+  if (!ViewPositionAt(p + ivec2(1, 0), r)) r = c;
+  if (!ViewPositionAt(p + ivec2(0, -1), u)) u = c;
+  if (!ViewPositionAt(p + ivec2(0, 1), d)) d = c;
+  const vec3 dx = abs(r.z - c.z) < abs(c.z - l.z) ? (r - c) : (c - l);
+  const vec3 dy = abs(d.z - c.z) < abs(c.z - u.z) ? (d - c) : (c - u);
+  vec3 n = cross(dx, dy);
+  const float len = length(n);
+  if (!(len > 1.0e-12)) return false;
+  n /= len;
+  if (dot(n, c) > 0.0) n = -n;  // face the camera (the origin)
+  normal = n;
+  return true;
+}
+
+// ---- Colour memory helpers ----------------------------------------------------------------------
+uint MemoryHash(uint x) {  // lowbias32
+  x ^= x >> 16u;
+  x *= 0x7feb352du;
+  x ^= x >> 15u;
+  x *= 0x846ca68bu;
+  x ^= x >> 16u;
+  return x;
+}
+
+int MemoryLevel(float camera_distance) {
+  return clamp(int(floor(log2(max(camera_distance, 1.0)))), 0, kMemoryMaxLevel);
+}
+
+// The cell holding world point p at a level: its first probe slot and its key (never 0).
+void MemoryKey(vec3 p, int level, out uint slot, out uint key) {
+  const float cell = kMemoryBaseCell * exp2(float(level));
+  const ivec3 c = ivec3(floor(p / cell));
+  uint h = MemoryHash(uint(level) * 0x9E3779B9u ^ uint(c.x));
+  h = MemoryHash(h ^ uint(c.y));
+  h = MemoryHash(h ^ uint(c.z));
+  slot = h & (kMemoryCells - 1u);
+  key = MemoryHash(uint(c.x) * 73856093u ^ uint(c.y) * 19349663u ^ uint(c.z) * 83492791u
+                   ^ uint(level + 1) * 2654435761u) | 1u;
+}
+
+// The same cell's other side (source check, Dec 1: SHaRC keys a voxel by its surface's direction too,
+// 3 normal-sign bits, so the two sides of a thin wall never share an entry). The trace does not know
+// the hit's surface normal, so ours splits by side instead: the first surface to fill a cell owns its
+// key; a sample whose normal points away from it (over 90 degrees) goes to this second key, and a
+// lookup that finds the first cell facing away from the ray tries this one.
+void MemorySideKey(inout uint slot, inout uint key) {
+  key = MemoryHash(key ^ 0x5BD1E995u) | 1u;
+  slot = MemoryHash(key ^ 0x27D4EB2Fu) & (kMemoryCells - 1u);
+}
+
+// The cell with `key` along its probe run, or -1 (cells are never emptied one by one, so an empty
+// slot ends the run; SHaRC's lookup also stops early at empty slots).
+int MemoryFind(uint slot, uint key) {
+  for (uint probe = 0u; probe < kMemoryProbes; ++probe) {
+    const uint s = (slot + probe) & (kMemoryCells - 1u);
+    const uint stored = rt_memory[s].key;
+    if (stored == 0u) return -1;
+    if (stored == key) return int(s);
+  }
+  return -1;
+}
+
+vec2 MemoryOctEncode(vec3 n) {
+  n /= (abs(n.x) + abs(n.y) + abs(n.z));
+  vec2 p = n.xy;
+  if (n.z < 0.0) p = (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+  return p * 0.5 + 0.5;
+}
+
+vec3 MemoryOctDecode(vec2 f) {
+  f = f * 2.0 - 1.0;
+  vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+  const float t = clamp(-n.z, 0.0, 1.0);
+  n.x += n.x >= 0.0 ? -t : t;
+  n.y += n.y >= 0.0 ? -t : t;
+  return normalize(n);
+}
+
+uint MemoryPackNormal(vec3 n) {
+  const uvec2 q = uvec2(clamp(MemoryOctEncode(n), 0.0, 1.0) * 255.0 + 0.5);
+  return q.x | (q.y << 8u);
+}
+
+vec3 MemoryUnpackNormal(uint v) {
+  return MemoryOctDecode(vec2(float(v & 255u), float((v >> 8u) & 255u)) / 255.0);
+}
+
+uint MemoryRecord() { return uint(sp.cache.w + 0.5); }
+
+// ---- Object colours ---------------------------------------------------------------------------------
+// The static mesh id of a scene instance (0: none, e.g. a moving mesh): a placed instance's job flags;
+// a ghost carries its mesh id in the custom index (detroit_rt_scene_ghost_append, Dec 1).
+uint ObjectIdOf(int instance) {
+  if (instance < 0 || uint(instance) >= uint(rt_instances.length())) return 0u;
+  if (uint(instance) < rt_jobs.job_count) {
+    if (uint(instance) >= uint(rt_jobs.entries.length())) return 0u;
+    const uint flags = rt_jobs.entries[instance].w;
+    return (flags & 0x80000000u) != 0u ? (flags & 0xFFFFFFu) : 0u;
+  }
+  if (((rt_instances[instance].custom_index_and_mask >> 24u) & 0x01u) == 0u) return 0u;  // not static
+  return rt_instances[instance].custom_index_and_mask & 0xFFFFFFu;
+}
+
+// Adds an on-screen colour of mesh `id` (a running mean of the first 64 samples, then 1/64 per sample).
+// With colour averaging (kColourAverageFlag) the frame's samples are summed and detroit_rt_memory_resolve blends
+// their mean in; without it many rays may update the same mesh in one frame and the last write wins.
+void ObjectColourLearn(uint id, vec3 c) {
+  if (id == 0u || id >= uint(rt_object_colour.length()) || id >= uint(rt_alive_ids.length())) return;
+  if (any(isnan(c)) || any(isinf(c))) return;
+  c = clamp(c, vec3(0.0), vec3(60000.0));
+  if (ColourAverageOn()) {
+    const uint a = 4u * id;
+    if (a + 3u >= uint(rt_colour_accum.length())) return;
+    if (atomicAdd(rt_colour_accum[a + 3u], 1u) < kMemoryMaxSamplesPerFrame) {
+      ColourAccumAdd(a, c.r);
+      ColourAccumAdd(a + 1u, c.g);
+      ColourAccumAdd(a + 2u, c.b);
+    }
+    return;
+  }
+  const uint gen = rt_alive_ids[id].z;
+  const uvec4 e = rt_object_colour[id];
+  uint n = e.w == gen ? (e.y >> 16u) : 0u;
+  vec3 m = c;
+  if (n != 0u) {
+    const vec3 old = vec3(unpackHalf2x16(e.x), unpackHalf2x16(e.y & 0xFFFFu).x);
+    if (!any(isnan(old)) && !any(isinf(old))) m = mix(old, c, 1.0 / float(min(n + 1u, 64u)));
+  }
+  n = min(n + 1u, 65535u);
+  rt_object_colour[id] = uvec4(packHalf2x16(m.rg), (packHalf2x16(vec2(m.b, 0.0)) & 0xFFFFu) | (n << 16u),
+                               MemoryRecord(), gen);
+}
+
+// The learned colour of mesh `id`, when it has at least 8 samples of this mesh generation that are not
+// older than the memory's age limit.
+bool ObjectColourFind(uint id, out vec3 c) {
+  c = vec3(0.0);
+  if (id == 0u || id >= uint(rt_object_colour.length()) || id >= uint(rt_alive_ids.length())) return false;
+  const uvec4 e = rt_object_colour[id];
+  if (e.w != rt_alive_ids[id].z || (e.y >> 16u) < 8u) return false;
+  if (float(MemoryRecord() - e.z) > max(sp.cache.z, 1.0)) return false;
+  c = vec3(unpackHalf2x16(e.x), unpackHalf2x16(e.y & 0xFFFFu).x);
+  return !any(isnan(c)) && !any(isinf(c));
+}
+
+// ---- Surface colours (see RtObjectColour) ------------------------------------------------------------
+const float kSurfaceWindow = 32.0;  // Kickstart RT's averageWindow: each write moves 2 / (1 + 32) (ours)
+const uint kSurfaceReplaceAge = 3600u;  // records: an entry not written for ~2 min may give its place
+
+uint SurfaceKey(uint id, uint primitive) { return (id << 18u) | ((primitive >> 3u) & 0x3FFFFu); }
+
+// The entry of mesh `id`'s triangle group in its probe run, or -1. `claim`: take an empty (or long
+// unwritten, or dead) slot when the key is not there; `claimed` then says the entry is new to the key.
+int SurfaceEntry(uint key, uint record, bool claim, out bool claimed) {
+  claimed = false;
+  const uint slot = MemoryHash(key ^ 0x2C1B3C6Du) & (kSurfaceEntries - 1u);
+  int stale = -1;
+  uint stale_key = 0u;
+  for (uint probe = 0u; probe < kSurfaceProbes; ++probe) {
+    const uint s = (slot + probe) & (kSurfaceEntries - 1u);
+    uint stored = rt_surface_colour[s].x;
+    if (stored == 0u && claim) {
+      stored = atomicCompSwap(rt_surface_colour[s].x, 0u, key);
+      if (stored == 0u) {
+        claimed = true;
+        return int(s);
+      }
+    }
+    if (stored == key) return int(s);
+    if (stored == 0u) return -1;  // never emptied one by one: nothing further along
+    if (claim && stale < 0) {
+      const uint other_id = stored >> 18u;
+      const bool dead = other_id >= uint(rt_alive_ids.length()) || rt_alive_ids[other_id].z != rt_surface_colour[s].w;
+      if (dead || ((record - (rt_surface_colour[s].z >> 16u)) & 0xFFFFu) > kSurfaceReplaceAge) {
+        stale = int(s);
+        stale_key = stored;
+      }
+    }
+  }
+  if (stale >= 0 && atomicCompSwap(rt_surface_colour[uint(stale)].x, stale_key, key) == stale_key) {
+    claimed = true;
+    return stale;
+  }
+  return -1;
+}
+
+// Shared-exponent RGB, as GL_EXT_texture_shared_exponent's RGB9_E5 (9-bit mantissas, a 5-bit exponent, bias 15):
+// one word for the surface colour, so the entry has room for the mirror score (Dec 4 2026).
+uint PackRgb9e5(vec3 c) {
+  c = clamp(c, vec3(0.0), vec3(65408.0));
+  const float largest = max(max(c.r, c.g), max(c.b, 1.0e-30));
+  int exponent = clamp(int(floor(log2(largest))), -16, 15) + 16;  // biased shared exponent, 0-31
+  float step_size = exp2(float(exponent - 24));                    // one mantissa step: 2^(e - 15 - 9)
+  if (floor(largest / step_size + 0.5) >= 512.0 && exponent < 31) {
+    ++exponent;
+    step_size *= 2.0;
+  }
+  const uvec3 q = uvec3(min(floor(c / step_size + 0.5), vec3(511.0)));
+  return q.r | (q.g << 9u) | (q.b << 18u) | (uint(exponent) << 27u);
+}
+
+vec3 UnpackRgb9e5(uint v) {
+  return vec3(float(v & 511u), float((v >> 9u) & 511u), float((v >> 18u) & 511u)) * exp2(float(int(v >> 27u) - 24));
+}
+
+const uint kSurfaceHasColourBit = 1u;
+const uint kSurfaceMirrorBit = 0x8000u;
+const float kSurfaceScoreMax = 511.0;  // bits 1-9 (1-14 until the colour averaging, Dec 4 2026)
+// Bits 10-14 (Dec 4 2026): the frames the resolve averaged so far, capped at kSurfaceAverageFrames (0 = written by
+// the direct rule).
+const uint kSurfaceFramesShift = 10u;
+const uint kSurfaceAverageFrames = 16u;  // as the memory cells' kMemoryAverageFrames: 1 / 17 per frame after that
+
+// The fill's camera ray found triangle `primitive` of static mesh `id` under a screen pixel of `c`.
+// `mostly_reflection` (Dec 4 2026, MostlyReflection: the Hostage elevator's mirror walls): the pixel's colour is
+// mostly its reflection, so it teaches no colour; instead the group's mirror score moves towards 1 (a pixel that is
+// not moves it towards 0), at the colour's rate. Over 0.6 the group is marked mostly reflection, under 0.4 it is
+// not any more (the gap keeps a half-and-half group from switching every frame). Rays that hit a marked group take
+// nothing learned (ApplyMemory): the game's cubemap, as with the colour memory off.
+// With colour averaging (kColourAverageFlag, Dec 4 2026) the sample is only added to this frame's sums (the first
+// kMemoryMaxSamplesPerFrame per entry); detroit_rt_memory_resolve then moves the colour and the score towards the
+// frame's mean and mirror share. A newly claimed entry gets stamp 0 (the resolve starts it from this frame alone).
+bool SurfaceColourInject(uint id, uint primitive, vec3 c, bool mostly_reflection, uint record) {
+  if (id == 0u || id >= kObjectColourIds || id >= uint(rt_alive_ids.length())) return false;
+  if (any(isnan(c)) || any(isinf(c))) return false;
+  c = clamp(c, vec3(0.0), vec3(60000.0));
+  const uint gen = rt_alive_ids[id].z;
+  const uint key = SurfaceKey(id, primitive);
+  bool claimed;
+  const int found = SurfaceEntry(key, record, true, claimed);
+  if (found < 0) return false;
+  const uint s = uint(found);
+  if (ColourAverageOn()) {
+    const uint a = kSurfaceAccumBase + 4u * s;
+    if (a + 3u >= uint(rt_colour_accum.length())) return false;
+    if (claimed) rt_surface_colour[s].zw = uvec2(0u, gen);
+    if ((atomicAdd(rt_colour_accum[a + 3u], 1u) & 0xFFFFFFu) < kMemoryMaxSamplesPerFrame) {
+      if (mostly_reflection) {
+        atomicAdd(rt_colour_accum[a + 3u], 1u << 24u);
+      } else {
+        ColourAccumAdd(a, c.r);
+        ColourAccumAdd(a + 1u, c.g);
+        ColourAccumAdd(a + 2u, c.b);
+      }
+    }
+    return true;
+  }
+  const uvec4 e = rt_surface_colour[s];
+  const float rate = 2.0 / (1.0 + kSurfaceWindow);
+  const float sample_score = mostly_reflection ? 1.0 : 0.0;
+  // An earlier write of this mesh generation: average with it (else the first write sets both).
+  const bool earlier = !claimed && e.w == gen && (e.z >> 16u) != 0u;
+  const bool had_colour = earlier && (e.z & kSurfaceHasColourBit) != 0u;
+  vec3 m = had_colour ? UnpackRgb9e5(e.y) : vec3(0.0);
+  if (!mostly_reflection) m = had_colour ? mix(m, c, rate) : c;
+  const float score = earlier ? mix(float((e.z >> 1u) & 0x1FFu) / kSurfaceScoreMax, sample_score, rate) : sample_score;
+  const bool was_mirror = earlier && (e.z & kSurfaceMirrorBit) != 0u;
+  const bool mirror = was_mirror ? score > 0.4 : score > 0.6;
+  const uint stamp = max(record & 0xFFFFu, 1u);  // 0 = never written
+  const uint low = ((had_colour || !mostly_reflection) ? kSurfaceHasColourBit : 0u)
+                   | (uint(clamp(score, 0.0, 1.0) * kSurfaceScoreMax + 0.5) << 1u) | (mirror ? kSurfaceMirrorBit : 0u);
+  rt_surface_colour[s] = uvec4(key, PackRgb9e5(m), low | (stamp << 16u), gen);
+  return true;
+}
+
+// The surface colour of a hit on triangle `primitive` of static mesh `id`: its own group, else the
+// neighbouring groups of the same mesh (URTI v70). Not older than the memory's age limit. `mirror` (Dec 4
+// 2026): the first group found is marked mostly reflection; no colour, and the caller takes nothing learned.
+bool SurfaceColourFind(uint id, uint primitive, out vec3 c, out bool mirror) {
+  c = vec3(0.0);
+  mirror = false;
+  if (id == 0u || id >= kObjectColourIds || id >= uint(rt_alive_ids.length())) return false;
+  const uint gen = rt_alive_ids[id].z;
+  const uint record = MemoryRecord();
+  for (int i = 0; i < 3; ++i) {
+    const int group_step = i == 0 ? 0 : (i == 1 ? -8 : 8);
+    const int p = int(primitive) + group_step;
+    if (p < 0) continue;
+    bool unused;
+    const int found = SurfaceEntry(SurfaceKey(id, uint(p)), record, false, unused);
+    if (found < 0) continue;
+    const uvec4 e = rt_surface_colour[uint(found)];
+    if (e.w != gen || (e.z >> 16u) == 0u) continue;
+    if (float((record - (e.z >> 16u)) & 0xFFFFu) > min(max(sp.cache.z, 1.0), 60000.0)) continue;
+    if ((e.z & kSurfaceMirrorBit) != 0u) {
+      mirror = true;
+      return false;
+    }
+    if ((e.z & kSurfaceHasColourBit) == 0u) continue;
+    c = UnpackRgb9e5(e.y);
+    if (any(isnan(c)) || any(isinf(c))) continue;
+    c = max(c, vec3(0.0));
+    return true;
+  }
+  return false;
+}
+
+// ---- Sky and distance map (see RtObjectColour) ------------------------------------------------------------
+const float kDistanceMapFar = 40.0;        // m: closer pixels do not teach it (ours)
+const float kDistanceMapWindow = 16.0;     // exponential average, as the surface colours (ours)
+const uint kDistanceMapMaxAge = 600u;      // records (~20 s at 30 fps; ours)
+const uint kDistanceMapFlag = 512u;        // sp.extra.z bit 9 (RtPocDistanceMap)
+// sp.extra.z bit 10 (Dec 4 2026 test): on-screen hits skip the game's screen-top fade (rt_poc ReflectionScreenTopFade).
+const uint kNoTopFadeFlag = 1024u;
+// sp.extra.z bit 18 (Dec 4 2026 test, rt_poc ReflectionMemoryCells): reflection rays look up no memory cells; the
+// surface and object colours still answer.
+const uint kNoMemoryCellsFlag = 262144u;
+
+// ---- Pixels that are mostly reflection (Dec 4 2026) ---------------------------------------------------------
+// The Hostage elevator's mirror walls turned milky white with the colour memory on (fine with it off). The
+// screen colour the memory learns from already holds last frame's reflection (ours), so two mirrors facing each
+// other fed each other brighter every frame: the whitening loop RT handoffs 1-2 warned of. The colour is also
+// only right for the one view it was seen from. SHaRC keeps view-dependent light out of its cache (its optional
+// directional encoding exists for that) and Lumen's surface cache holds diffuse light only; we have no diffuse
+// image, but the game's specular image (SSR pass binding 3: specular colour x env-BRDF x occlusion x IBL
+// intensity, a = roughness; RT handoff 11) is the weight the game gives the pixel's reflection. Where that weight
+// times our reflection intensity is over sp.extra.z bits 11-17 (percent; 0 = off; rt_poc ReflectionShinySkip) the
+// pixel teaches neither the
+// memory, the surface colours nor its object's colour. Its triangle group's mirror score rises instead
+// (SurfaceColourInject); rays that hit a group marked mostly reflection take nothing learned (not even the memory
+// cells other pixels left there) and fall back to the game's cubemap, as with the memory off. Roughness 0.8 and
+// over is kept: no RT reflection is drawn there, so no loop.
+const uint kShinySkipShift = 11u;
+// Dec 5 2026 (a corridor of glossy LED walls lost its off-screen reflections at the author's 200 %: the walls were marked):
+// sp.extra.z bits 20-23 (rt_poc ReflectionShinyRough): only pixels smoother than that many 0.05 steps of roughness
+// count (2 = under 0.10: real mirrors); 0 = any roughness under 0.8, the Dec 4 rule.
+const uint kShinyRoughShift = 20u;
+
+ivec2 SpecularPixel(ivec2 pix) {
+  return ivec2((vec2(((pix * ivec2(2)) * CB._iScaleNeo4k.xy) + CB._iInputViewportOrigin) + vec2(0.5))
+               * CB._fUpscalingFactor);
+}
+
+// The loop's gain is that weight times our reflection intensity (sp.extra.y: main() multiplies every reflection by
+// it), so the cut-off applies to their product: at the author's 200 % the Hostage elevator's ceiling, weight 10-25 %,
+// still flickered (3.9 % of the screen; 0.07 % with the weight cut at 12 %).
+bool MostlyReflection(ivec2 pix) {
+  const uint percent = (uint(sp.extra.z + 0.5) >> kShinySkipShift) & 127u;
+  if (percent == 0u) return false;
+  const vec4 specular = texelFetch(SpecularColor, SpecularPixel(pix), 0);
+  const float gain = dot(specular.rgb, vec3(0.2126, 0.7152, 0.0722)) * max(sp.extra.y, 0.0);
+  const uint rough_steps = (uint(sp.extra.z + 0.5) >> kShinyRoughShift) & 15u;
+  const float max_roughness = rough_steps != 0u ? float(rough_steps) * 0.05 : 0.8;
+  return specular.w < max_roughness && gain * 100.0 > float(percent);
+}
+
+// The proper mirror fix (Dec 5 2026; the author chose it after the rule hid a dark glossy door in the LED corridor): the
+// screen colour the memory learns from is last frame's, which holds our reflection there as specular weight (binding
+// 3) x our denoised reflection (the denoiser's history, set 1 binding 13: premultiplied by its cubemap weight,
+// unexposed, the colour image's units). Taking that out before learning leaves what the surface shows on its own
+// (diffuse, emissive, the game's cubemap part), so mirrors no longer feed our reflection back into the memory and
+// glossy surfaces keep their colour. SHaRC keeps view-dependent light out of its cache the same way. Used when
+// sp.cache2.w bit 1 (RtPocMirrorSubtract, test word "subtract") is set and the history is this pass's own
+// (sp.denoise.y); otherwise the Dec 4 rule (MostlyReflection) decides as before.
+layout(set = 1, binding = 13) uniform sampler2D OurReflectionHistory;
+const uint kMirrorSubtractBit = 2u;
+bool MirrorSubtractOn() {
+  return (uint(max(sp.cache2.w, 0.0) + 0.5) & kMirrorSubtractBit) != 0u && sp.denoise.y > 0.5;
+}
+bool WithoutOurReflection(ivec2 pix, inout vec3 colour) {
+  if (!MirrorSubtractOn()) return false;
+  const ivec2 history_size = textureSize(OurReflectionHistory, 0);
+  if (history_size.x < 2 || any(lessThan(pix, ivec2(0))) || any(greaterThanEqual(pix, history_size))) return false;
+  const vec4 ours = texelFetch(OurReflectionHistory, pix, 0);
+  if (any(isnan(ours)) || any(isinf(ours))) return false;
+  const vec3 specular = max(texelFetch(SpecularColor, SpecularPixel(pix), 0).rgb, vec3(0.0));
+  colour = max(colour - specular * max(ours.rgb, vec3(0.0)), vec3(0.0));
+  return true;
+}
+
+uint DistanceMapTexel(vec3 dir_world, uint size, uint base) {
+  const vec2 uv = clamp(MemoryOctEncode(normalize(dir_world)), 0.0, 1.0);
+  const uvec2 t = min(uvec2(uv * float(size)), uvec2(size - 1u));
+  return base + t.y * size + t.x;
+}
+
+void DistanceMapLearnAt(uint i, vec3 c, uint record) {
+  const uvec4 e = rt_distance_map[i];
+  vec3 m = c;
+  if (e.w != 0u) {
+    const vec3 old = vec3(unpackHalf2x16(e.x), unpackHalf2x16(e.y).x);
+    if (!any(isnan(old)) && !any(isinf(old))) m = mix(old, c, 2.0 / (1.0 + kDistanceMapWindow));
+  }
+  rt_distance_map[i] = uvec4(packHalf2x16(m.rg), packHalf2x16(vec2(m.b, 0.0)), record, 1u);
+}
+
+// A screen pixel showing the sky or something far away in world direction `dir_world`.
+void DistanceMapLearn(vec3 dir_world, vec3 c, uint record) {
+  if (any(isnan(c)) || any(isinf(c)) || any(isnan(dir_world)) || !(dot(dir_world, dir_world) > 0.0)) return;
+  c = clamp(c, vec3(0.0), vec3(60000.0));
+  DistanceMapLearnAt(DistanceMapTexel(dir_world, kDistanceMapSize, 0u), c, record);
+  DistanceMapLearnAt(DistanceMapTexel(dir_world, kDistanceMapCoarse, kDistanceMapSize * kDistanceMapSize), c, record);
+}
+
+// The colour the screen showed far away in this world direction lately (the fine map, else the coarse).
+bool DistanceMapFind(vec3 dir_world, out vec3 c) {
+  c = vec3(0.0);
+  if (any(isnan(dir_world)) || !(dot(dir_world, dir_world) > 0.0)) return false;
+  const uint record = MemoryRecord();
+  for (int level = 0; level < 2; ++level) {
+    const uint i = level == 0 ? DistanceMapTexel(dir_world, kDistanceMapSize, 0u)
+                              : DistanceMapTexel(dir_world, kDistanceMapCoarse, kDistanceMapSize * kDistanceMapSize);
+    const uvec4 e = rt_distance_map[i];
+    if (e.w == 0u || ((record - e.z) & 0xFFFFFFu) > kDistanceMapMaxAge) continue;
+    c = vec3(unpackHalf2x16(e.x), unpackHalf2x16(e.y).x);
+    if (any(isnan(c)) || any(isinf(c))) continue;
+    c = max(c, vec3(0.0));
+    return true;
+  }
+  return false;
+}
+
+// What the memory holds at world point p for a ray travelling dir (world space): the weight (0 =
+// nothing usable; it fades with the cell's age) and the colour. The cell's surface must face the
+// ray. camera_distance picks the level the point is filled at from about this far. Sharp lookups
+// (sp.prev_centre.x, Dec 1 test 2): two finer levels first (cells stored while the camera was 2-4x
+// closer: a quarter of the size), then that level, then one coarser; before: that level, one finer,
+// one coarser. (The pod hall's ceiling reflected the pods as soft blobs from 12-24 cm cells.)
+// jitter (-0.5..0.5 per axis, new for every ray and frame) moves the looked-up point by up to half a
+// cell, so neighbouring cells blend over frames instead of showing as blocks; where the moved point
+// finds nothing, the point itself is tried. found / facing_away: for the counters.
+float MemoryLookup(vec3 p, vec3 dir, float camera_distance, bool moving, vec3 jitter, out vec3 colour,
+                   out bool found, out bool facing_away) {
+  colour = vec3(0.0);
+  found = false;
+  facing_away = false;
+  if (!MemoryLookupsOn()) return 0.0;
+  const int base = MemoryLevel(camera_distance);
+  const uint record = MemoryRecord();
+  const float max_age = max(moving ? sp.cache2.z : sp.cache.z, 1.0);
+  const bool sharp = sp.prev_centre.x > 0.5;
+  const bool old_cells = sp.prev_centre.z > 0.5;
+  const bool side_keys = (uint(sp.extra.z + 0.5) & kMemoryFlagSides) != 0u;
+  for (int i = 0; i < 4; ++i) {
+    // The fill writes each sample at its level and the next coarser one. Sharp: one finer level (seen
+    // from closer), this level, then the coarser copies. Old cells (F7 shot): the coarser copy only,
+    // i.e. the cell size before Dec 1 (3 cm x 2^level).
+    int level;
+    if (old_cells) {
+      if (i == 2) break;
+      level = base + 1 + i;
+    } else if (sharp) {
+      level = base + (i == 0 ? -1 : (i == 1 ? 0 : (i == 2 ? 1 : 2)));
+    } else {
+      if (i == 3) break;
+      level = base + (i == 0 ? 0 : (i == 1 ? -1 : 1));
+    }
+    if (level < 0 || level > kMemoryMaxLevel) continue;
+    const float cell = kMemoryBaseCell * exp2(float(level));
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      uint slot;
+      uint key;
+      MemoryKey(attempt == 0 ? p + jitter * cell : p, level, slot, key);
+      int s = MemoryFind(slot, key);
+      if (s < 0) continue;  // nothing at the moved point: the point itself
+      found = true;
+      // Facing away: the other side of a thin surface (or a corner). That side has its own cell
+      // (MemorySideKey) when the fill met it.
+      if (dot(MemoryUnpackNormal(rt_memory[s].b_normal >> 16u), dir) > 0.1 && side_keys) {
+        MemorySideKey(slot, key);
+        const int other = MemoryFind(slot, key);
+        if (other >= 0) s = other;
+      }
+      const uint b_normal = rt_memory[s].b_normal;
+      if (dot(MemoryUnpackNormal(b_normal >> 16u), dir) > 0.1) {
+        facing_away = true;
+        break;  // the moved point's cell exists but is unusable: not the point itself
+      }
+      const float age = float(MemoryAge(record, rt_memory[s].stamp));
+      const float weight = 1.0 - smoothstep(0.5 * max_age, max_age, age);
+      if (!(weight > 0.0)) break;
+      const vec3 c = vec3(unpackHalf2x16(rt_memory[s].rg), unpackHalf2x16(b_normal & 0xFFFFu).x);
+      if (any(isnan(c)) || any(isinf(c))) return 0.0;
+      colour = max(c, vec3(0.0));
+      return weight;
+    }
+  }
+  return 0.0;
+}

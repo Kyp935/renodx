@@ -1,0 +1,1132 @@
+// Detroit RT reflections: the ray-traced reflection pass (research only; DETROIT_RT_POC builds,
+// RtPoc=4). Shared body of detroit_rt_reflect.comp.vk.glsl (RT_AIM 0) and
+// detroit_rt_reflect_aim.comp.vk.glsl (RT_AIM 1: the game's baked cubemaps aimed at the hit).
+//
+// An RT-owned pass, independent of DGI's screen-space reflections (SSSR): it runs at the game's SSR
+// ray-march dispatch (0xBDD97306, ssr_capture.hpp) whether SSSR is on or off, reads the game's own
+// descriptor set 0 (same bindings, same constant buffer) and fills the same two outputs, so the
+// game's later passes (SSR temporal 0x293BCBD8, upsample / composite 0x9FAEC0C2) keep working.
+// No depth-pyramid march and no reflection cache: each reflection ray is traced through the scene
+// rebuilt from the game's own buffers (rt_poc.cpp). Colour sources, in order:
+//   1. the screen, where the hit is visible (why map green);
+//   2. the same object in front of a hidden hit (light green, "borrowed");
+//   3. the colour memory: what the hit point looked like on screen earlier (cyan; detroit_rt_common
+//      MemoryLookup, filled by detroit_rt_memory_fill); it beats a borrow;
+//   4. the aimed cubemap, for hidden / off-screen hits on static meshes (white; RT_AIM 1 only);
+//   otherwise nothing (weight 0): the game's own cubemap shows there.
+// Split view (kRtSplitPercent > 0): pixels left of the split are not touched (they keep SSSR's or
+// the game's result, written earlier in the same command buffer).
+//
+// Started from DGI's SSSR trace (detroit_sssr_trace.comp.vk.glsl): pixel mapping, normal /
+// roughness decode, GGX ray generation, colour sampling, reprojection vectors and output packing
+// mirror the game's shader as that one does.
+//
+// SPDX-License-Identifier: MIT
+
+#ifndef RT_CUSTOM_LOCAL_SIZE  // detroit_rt_gi declares 16 x 16 (tile ray sharing, Dec 5 2026)
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+#endif
+
+#include "detroit_rt_common.glsli"
+
+// Pixels left of this percentage of the width are not touched (split view).
+layout(constant_id = 0) const int kRtSplitPercent = 0;
+
+// ---- GGX ray generation (blue noise, up to 10 retries below the surface) ---
+void GenerateRay(ivec2 pix, int slice, vec3 N, float roughness, vec3 view_ray,
+                 out vec3 H, out vec3 R) {
+  ivec2 offset = ivec2(0);
+  H = N;
+  R = reflect(normalize(view_ray), N);
+  for (int i = 0; i < 10; ++i) {
+    const vec4 noise = texelFetch(
+        BlueNoiseMultiRaysGGXSampler,
+        ivec3((pix.x + offset.x) & 31, (pix.y + offset.y) & 31, slice), 0);
+    const float u2 = mix(0.0500000007450580596923828125, 0.949999988079071044921875,
+                         fract(noise.y + CB._fHaltonY_GGX));
+    const float a2 = roughness * roughness;
+    const float phi = 6.283185482025146484375
+        * mix(0.0500000007450580596923828125, 0.949999988079071044921875,
+              fract(noise.x + CB._fHaltonX_GGX));
+    float cos_theta = 1.0;
+    if (roughness > 0.007000000216066837310791015625) {
+      cos_theta = sqrt((1.0 - u2) / (1.0 + (((a2 * a2) - 1.0) * u2)));
+    }
+    const float sin_theta = sqrt(1.0 - (cos_theta * cos_theta));
+    const vec3 up = abs(N.z) < 0.999000012874603271484375 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    const vec3 T = normalize(cross(up, N));
+    H = (T * (sin_theta * cos(phi))) + (cross(N, T) * (sin_theta * sin(phi))) + (N * cos_theta);
+    R = reflect(normalize(view_ray), H);
+    if (!(dot(R, N) < 0.0)) return;
+    offset.x += ((i & 1) != 0) ? -7 : 5;
+    offset.y += ((i & 2) != 0) ? 3 : -8;
+  }
+}
+
+struct RayResult {
+  vec3 color;
+  float weight;  // alpha contribution (0 = nothing: the game's cubemap shows)
+  vec2 motion;   // reflection motion vector (1024 = invalid)
+  vec2 hit_px;   // hit position in output-viewport pixels (game's pairing test)
+  int reason;    // the outcome (why map): see WhyColour()
+  float px_per_rad;  // screen hits: pixels a 1-radian change of direction moves the hit (0 otherwise)
+};
+
+// Why map (debug view 3): the outcome that supplied most of the first ray's reflection. 40 and 44
+// become 43 in main() when the ray's final weight is under half. Early outs (main): red = not
+// traced (no SSR normal), purple = too rough, dark grey = flagged but no specular colour.
+vec3 WhyColour(int reason) {
+  if (reason == 40) return vec3(0.0, 1.0, 0.0);    // green (#00FF00): colour from the screen
+  if (reason == 41) return vec3(1.0, 0.0, 1.0);    // magenta (#FF00FF): hit hidden / off screen, no colour
+  if (reason == 42) return vec3(1.0, 1.0, 0.0);    // yellow (#FFFF00): nothing within reach
+  if (reason == 43) return vec3(1.0, 0.2, 0.0);    // orange (~#FF7C00): on-screen hit, mostly faded out
+  if (reason == 44) return vec3(0.5, 1.0, 0.5);    // light green (~#BCFFBC): hidden hit, colour borrowed from
+                                                   // the same object in front of it
+  if (reason == 45) return vec3(1.0, 1.0, 1.0);    // white: the game's cubemap aimed at the ray-traced hit
+  if (reason == 46) return vec3(0.0, 1.0, 1.0);    // cyan (#00FFFF): the colour memory (seen there earlier)
+  if (reason == 47) return vec3(0.55, 0.3, 0.1);   // brown: the object's average colour (no memory cell)
+  if (reason == 48) return vec3(0.0, 0.3, 1.0);    // blue: the surface colour (its triangle group, no memory cell)
+  if (reason == 49) return vec3(0.7, 0.5, 1.0);    // lilac: hit nothing, the sky and distance map's colour
+  if (reason == 11) return vec3(0.5, 0.5, 0.5);    // grey: sky at the origin
+  return vec3(0.0, 0.0, 1.0);                      // blue: unexpected
+}
+
+// Per ray (TraceRayRt): where it started, went and hit.
+vec3 g_rt_p0 = vec3(0.0);       // the reflecting point (view space)
+vec3 g_rt_dir = vec3(0.0);      // the ray's direction (view space)
+vec3 g_rt_half = vec3(0.0);     // the half vector the ray was made from
+int g_rt_hit_instance = -1;     // the instance the ray hit
+float g_rt_hit_t = 0.0;         // ... at this distance from the ray's start
+bool g_learn_object = false;    // this ray teaches its hit object's colour (main: ray 0, 1 pixel in 64)
+bool g_rt_hit_known = false;
+vec3 g_rt_hit_view = vec3(0.0);
+int g_rt_holes = 0;             // see-through hits this ray stepped past (TraceRayRt)
+bool g_rt_screen_hidden = false;  // the depth check found something else in front of the hit (pop finder word 9)
+uint g_rt_hit_primitive = 0u;   // the triangle the ray hit (surface colours)
+
+// Is the hit something the camera sees through (source check, Dec 1: URTI "a ray that hits a card where
+// the camera sees through it ... steps on to the next hit"; on screen: "if the camera sees further than
+// this point (or the sky), it is a hole")? All our geometry is opaque, so hair cards, fences, grates and
+// glass reflected as solid shapes. True when the hit is on screen and the screen there shows the sky
+// or a surface clearly behind it (moving meshes get more slack: they are refit a frame late).
+bool SeeThroughAt(vec3 hit_view, uint eye, int instance) {
+  const vec4 clip = CB._mProjection[eye] * vec4(hit_view, 1.0);
+  if (!(clip.w > 1.0e-4)) return false;
+  const vec2 uv = (clip.xy / clip.w) * 0.5 + 0.5;
+  if (any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) return false;
+  const vec2 out_size = vec2(CB._uiOutputViewportSize);
+  bool moving = false;
+  if (instance >= 0 && uint(instance) < uint(rt_instances.length())) {
+    moving = ((rt_instances[instance].custom_index_and_mask >> 24u) & 0x02u) != 0u;
+  }
+  const float slack = 0.03 * abs(hit_view.z) + (moving ? 0.1 : 0.03);
+  // All four nearest depth texels must show the sky or a surface clearly further: at an object's
+  // outline one texel often shows the background, which is not a hole (more cautious than URTI's one
+  // test; it keeps reflected outlines from leaking).
+  const ivec2 base = ivec2(floor(uv * out_size - 0.5));
+  for (int i = 0; i < 4; ++i) {
+    const ivec2 texel = clamp(base + ivec2(i & 1, i >> 1), ivec2(0), ivec2(out_size) - 1);
+    const float d = texelFetch(DepthSampler, texel, 0).x;
+    if (d <= 0.0) continue;  // the sky there
+    const vec3 surface_ray =
+        (CB._mInvProjection[eye] * vec4((vec2(texel) * CB._fOutputViewportInverseSize) * 2.0 - 1.0, 0.0, 1.0)).xyz;
+    // View space looks down -z: a surface not clearly further than the hit means it is no hole.
+    if (!(surface_ray.z / d < hit_view.z - slack)) return false;
+  }
+  return true;
+}
+ivec2 g_spec_pix = ivec2(0);    // the pixel in the game's render-size images (zone IDs)
+
+#if RT_AIM
+// ---- Cubemap aiming: the game's cubemap pass's data (set 3) ------------------
+// Copies of the game's structs (std140, as the decompiled 0x32EC9A05 declares them).
+struct RtAimClusterCell { uint LightCount; uint LightFirstIndex; };
+struct RtAimIbl {
+  mat4 _mVsToLs[2];
+  mat4 _mLsToWs;
+  vec4 _vfExtentSceneZone;
+  vec4 _vfParameters;
+  vec4 _vfLsBoxMin;
+  vec4 _vfLsBoxMax;
+  uint _uUVSpecularEnable;
+  float _fUVSpecularBlend;
+  uint _uiSpecular0TextureIndex;
+  uint _uiSpecular1TextureIndex;
+};
+struct RtAimIblArray { RtAimIbl _aArray[128]; };
+struct RtAimIblPass {
+  mat4 _mInvProjMatrix[2];
+  vec4 _vfProjSetup;
+  vec4 _vfViewportTranslationScaling;
+  ivec4 _viNoiseOffset;
+  uint _uEyeIndex;
+  uint _uEyeIndexAlignment;
+  uint _uDebugDisplay;
+  float _fFarPlaneZ;
+};
+struct RtAimCascadedShadow {
+  mat4 _mCascadeMatrix[2][8];
+  mat4 _mViewSpaceToStaticShadowMapSpace[2];
+  vec4 _vfCascadeShadowAttenuation;
+  vec4 _vfShadowCascadeTextureTexelSize;
+  vec4 _vfStaticShadowBlurRadius;
+  vec4 _vfCascadeLinearZProjFactors[8];
+  vec4 _vfCascadeParams[8];
+};
+struct RtAimClusterLightSetup {
+  RtAimCascadedShadow _CascadedShadow;
+  vec4 _vfSkinUVParamsAndNormalBias;
+  vec4 _vfShadowTextureTexelSize;
+  vec4 _vfDummy_SkinFresnelF0AndF90;
+  uint _uiCascadedUsed;
+  float _fSSSWidth;
+  float _fOffsetBias;
+  float _fDummy;
+};
+struct RtAimClusterInfo {
+  mat4 _mViewToClusterView[2];
+  mat4 _mClusterProjMatrix;
+  mat4 _mClusterInvProjMatrix;
+  vec4 _vfLeftEyeToCombinedEyeVsDeltaXZ;
+  uint _uiFinestMipWidth;
+  uint _uiFinestMipHeight;
+  uint _uiFinestMipDepth;
+  uint _uiFinestMipWidthHeight;
+  float _fZSliceGeomFactor;
+  float _fRcpLogZSliceGeomFactor;
+  float _fDummy0;
+  float _fDummy1;
+  float _fNearP;
+  float _fInvNearP;
+  float _fFarP;
+  float _fClusterCoincidentWithCamera;
+};
+struct RtAimClusterLightSetupInfo { RtAimClusterLightSetup _LightSetup; RtAimClusterInfo _ClusterInfo; };
+
+layout(set = 3, binding = 24, std430) readonly buffer RtAimCells { RtAimClusterCell rt_aim_cells[]; };
+layout(set = 3, binding = 25, std430) readonly buffer RtAimIndices { uint rt_aim_indices[]; };
+layout(set = 3, binding = 52, std140) uniform RtAimClusterBlock { RtAimClusterLightSetupInfo rt_aim_cluster; };
+layout(set = 3, binding = 53, std140) uniform RtAimPassBlock { RtAimIblPass rt_aim_pass; };
+layout(set = 3, binding = 54, std140) uniform RtAimIblBlock { RtAimIblArray rt_aim_ibl; };
+layout(set = 3, binding = 4) uniform samplerCube rt_aim_cubes[];
+layout(set = 3, binding = 9) uniform sampler2D rt_aim_zone;
+
+// The game's cubemap light for the point P (its probe list, zone filter, weights, intensity and
+// front-to-back blend, as 0x32EC9A05), but each probe looked up from its capture point (the local
+// origin) towards the ray-traced hit. coverage: the summed probe weight (0: no probe).
+vec3 RtAimedCubemap(vec3 P, vec3 hit, float roughness, out float coverage) {
+  coverage = 0.0;
+  const uint eye = min(rt_aim_pass._uEyeIndex, 1u);
+  const uint cw = rt_aim_cluster._ClusterInfo._uiFinestMipWidth;
+  const uint ch = rt_aim_cluster._ClusterInfo._uiFinestMipHeight;
+  const uint cd = rt_aim_cluster._ClusterInfo._uiFinestMipDepth;
+  if (cw == 0u || ch == 0u || cd == 0u || !(P.z < 0.0)) return vec3(0.0);
+  const vec4 cp = rt_aim_cluster._ClusterInfo._mClusterProjMatrix * vec4(P, 1.0);
+  if (!(abs(cp.w) > 1.0e-6)) return vec3(0.0);
+  const vec3 cn = cp.xyz / cp.w;
+  const int cx = clamp(int(float(cw) * (cn.x * 0.5 + 0.5)), 0, int(cw) - 1);
+  const int cy = clamp(int(float(ch) * (cn.y * 0.5 + 0.5)), 0, int(ch) - 1);
+  const int cz = clamp(int(log((-P.z) * rt_aim_cluster._ClusterInfo._fInvNearP)
+                           * rt_aim_cluster._ClusterInfo._fRcpLogZSliceGeomFactor), 0, int(cd) - 1);
+  const uint cell = (uint(cx) + uint(cy) * cw + uint(cz) * rt_aim_cluster._ClusterInfo._uiFinestMipWidthHeight) * 3u + 1u;
+  // Every read of the game's buffers is checked against their bound size.
+  if (cell >= uint(rt_aim_cells.length())) return vec3(0.0);
+  const uint first = rt_aim_cells[cell].LightFirstIndex;
+  const uint count = min(rt_aim_cells[cell].LightCount, 128u);
+  const uint index_count = uint(rt_aim_indices.length());
+  if (first > index_count || count > index_count - first) return vec3(0.0);
+  const ivec2 zone_size = textureSize(rt_aim_zone, 0);
+  if (zone_size.x <= 0 || zone_size.y <= 0) return vec3(0.0);
+  const uint zone = uint((texelFetch(rt_aim_zone, clamp(g_spec_pix, ivec2(0), zone_size - 1), 0).x * 255.0) + 0.1);
+  const uint zone_bit = zone < 32u ? (1u << zone) : 0u;
+  const float hit_reach = length(hit - P);
+  vec3 sum = vec3(0.0);
+  float remaining = 1.0;
+  for (int i = int(count) - 1; i >= 0; --i) {
+    const uint p = rt_aim_indices[first + uint(i)];
+    if (p >= 128u) continue;
+    const uint mask = uint(rt_aim_ibl._aArray[p]._vfExtentSceneZone.w);
+    if (!(zone >= 32u || mask == 0u || (zone_bit & mask) != 0u)) continue;
+    const mat4 vs_to_ls = rt_aim_ibl._aArray[p]._mVsToLs[eye];
+    const vec4 params = rt_aim_ibl._aArray[p]._vfParameters;
+    const vec3 p_ls = (vs_to_ls * vec4(P, 1.0)).xyz;
+    const vec3 fade = smoothstep(vec3(params.x), vec3(1.0), abs(p_ls / rt_aim_ibl._aArray[p]._vfExtentSceneZone.xyz));
+    const float w = (1.0 - fade.x) * (1.0 - fade.z) * (1.0 - fade.y);
+    if (!(w > 0.0)) continue;
+    // Towards the hit from the capture point; a hit almost at the capture point keeps the game's
+    // box-projected direction for this ray.
+    const vec3 h_ls = (vs_to_ls * vec4(hit, 1.0)).xyz;
+    const float h_len = length(h_ls);
+    vec3 dir_ls;
+    if (h_len > 0.05) {
+      dir_ls = h_ls / h_len;
+    } else {
+      const vec3 r_ls = normalize(mat3(vs_to_ls) * g_rt_dir);
+      const vec3 t3 = max((rt_aim_ibl._aArray[p]._vfLsBoxMax.xyz - p_ls) / r_ls,
+                          (rt_aim_ibl._aArray[p]._vfLsBoxMin.xyz - p_ls) / r_ls);
+      dir_ls = normalize(p_ls + r_ls * min(min(t3.x, t3.y), t3.z));
+    }
+    vec3 dir = params.z > 0.0 ? dir_ls : mat3(rt_aim_ibl._aArray[p]._mLsToWs) * dir_ls;
+    dir.y = -dir.y;
+    const uint t0 = rt_aim_ibl._aArray[p]._uiSpecular0TextureIndex;
+    if (t0 >= 128u) continue;
+    // Mip: the blur this ray's footprint has at the probe (never blurrier than the game's own
+    // roughness * max mip).
+    const float game_mip = roughness * params.y;
+    const float size = float(textureSize(rt_aim_cubes[nonuniformEXT(t0)], 0).x);
+    const float footprint = CB._fBlurFactor * hit_reach * (roughness * roughness);
+    const float mip = clamp(log2(max(footprint / max(h_len, 0.05) * size * 0.6366, 1.0e-6)), 0.0, max(game_mip, 0.0));
+    vec3 colour = textureLod(rt_aim_cubes[nonuniformEXT(t0)], dir, mip).xyz;
+    const float blend = rt_aim_ibl._aArray[p]._fUVSpecularBlend;
+    const uint t1 = rt_aim_ibl._aArray[p]._uiSpecular1TextureIndex;
+    if (blend != 0.0 && t1 < 128u) colour = mix(colour, textureLod(rt_aim_cubes[nonuniformEXT(t1)], dir, mip).xyz, blend);
+    sum += colour * params.w * (remaining * w);
+    remaining *= (1.0 - w);
+    if (remaining < 1.0e-4) break;
+  }
+  coverage = 1.0 - remaining;
+  return max(sum, vec3(0.0));
+}
+#endif  // RT_AIM
+
+// Motion vector of a reflection whose (virtual) hit point is hit_view, as the
+// game builds it for static geometry: mirror the hit about the surface in the
+// previous frame and project that.
+vec2 ReflectionMotion(vec2 uv0, vec3 origin_view, vec3 half_view, vec3 hit_view) {
+  const uint eye = CB._uEyeIndex;
+  const vec3 prev_hit = (CB._mVsPosToPrevVsPos[eye] * vec4(hit_view, 1.0)).xyz;
+  const vec3 prev_normal = (CB._mVsPosToPrevVsPos[eye] * vec4(half_view, 0.0)).xyz;
+  const vec3 prev_origin = (CB._mVsPosToPrevVsPos[eye] * vec4(origin_view, 1.0)).xyz;
+  const vec3 delta = prev_hit - prev_origin;
+  const vec3 mirrored = prev_origin + (delta - (prev_normal * (2.0 * dot(delta, prev_normal))));
+  const vec4 prev_clip = CB._mPrevProjection[eye] * vec4(mirrored, 1.0);
+  if (prev_clip.w <= 0.0) return vec2(1024.0);
+  return uv0 - (((prev_clip.xy * 0.5) / vec2(prev_clip.w)) + vec2(0.5));
+}
+
+// A ray that hits nothing (URTI v84: "a ray that hits nothing takes its colour there"): the sky and
+// distance map's colour in its direction when the map has a recent one (only the sky and things over
+// 40 m away teach it), as a point far along the ray; otherwise nothing (the game's cubemap).
+RayResult MissResult(RayResult result, vec2 uv0, vec3 R, uint eye) {
+  if ((uint(sp.extra.z + 0.5) & kDistanceMapFlag) == 0u || sp.denoise2.x < 0.5) return result;  // no camera
+  vec3 c;
+  if (!DistanceMapFind(mat3(sp.inv_view) * R, c)) return result;
+  result.color = c;
+  result.weight = 1.0;
+  result.reason = 49;
+  const vec3 far_view = g_rt_p0 + R * 1000.0;
+  if (CB._iHandleMotion != 0) result.motion = ReflectionMotion(uv0, g_rt_p0, g_rt_half, far_view);
+  const vec4 clip = CB._mProjection[eye] * vec4(far_view, 1.0);
+  result.hit_px = clip.w > 0.0 ? ((clip.xy / clip.w) * 0.5 + 0.5) * vec2(CB._uiOutputViewportSize) : vec2(-1.0e4);
+  return result;
+}
+
+// ---- One ray-traced reflection ray: the hit, then the screen's (or a borrowed) colour ----
+RayResult TraceRayRt(vec2 uv0, vec3 P0, vec3 N, vec3 H, vec3 R, float roughness, uint eye, uint mask) {
+  RayResult result;
+  result.color = vec3(0.0);
+  result.weight = 0.0;
+  result.motion = vec2(1024.0);
+  result.hit_px = vec2(-1.0e4);
+  result.reason = 42;
+  result.px_per_rad = 0.0;
+  g_rt_p0 = P0;
+  g_rt_dir = R;
+  g_rt_half = H;
+  g_rt_hit_instance = -1;
+  g_rt_hit_known = false;
+  g_rt_holes = 0;
+  g_rt_screen_hidden = false;
+
+  // Start just off the surface (scaled with distance: the depth buffer's precision).
+  const float origin_distance = length(P0);
+  const vec3 origin = P0 + N * (0.003 + 0.002 * origin_distance);
+  // Shorter rays on rough surfaces (their reflections are blurred and faded). Rays towards the
+  // camera were cut at max(3 m, the camera's plane) until Dec 1 (the scene then held only what the
+  // camera drew); with the ghost scenery what is above and behind the camera is there, and that hard
+  // cut made the ceiling's reflection fade out and flicker when looking straight down. sp.trace.y:
+  // the time budget's range scale (1 unless RtPocBudgetMs is set and exceeded), x 2.5 in the F7 set's
+  // "long rays" shot (off-screen work: rays stop at ~10 m, sooner on rough surfaces).
+  const float range_scale = sp.trace.y > 0.0 ? clamp(sp.trace.y, 0.25, 4.0) : 1.0;
+  const float full_t = max(CB._fMaxDistance, 10.0) * mix(1.0, 0.4, smoothstep(0.2, 0.7, roughness)) * range_scale;
+  const float max_t = full_t;
+  // URTI steps through see-through hits ("up to six"; reflections 1-3 hops): sp.trace.x hops, each
+  // starting 2 cm past the last hit on the same ray.
+  const int hole_hops = clamp(int(sp.trace.x + 0.5), 0, 3);
+  // URTI (docs/JOURNAL.md v56): "Occluders closer than 6 cm ignored (5 cm for reflections)", added for
+  // decals laid just above the ground that stopped rays a few centimetres away. sp.extra.z bits 2-7: cm.
+  // (Dec 1 source-check test: ~0.5 % of first rays hit remembered scenery within 2 cm of their start.)
+  float t_min = float((uint(sp.extra.z + 0.5) >> 2u) & 63u) * 0.01;
+  float t = 0.0;
+  int hit_instance = -1;
+  vec3 hit_view = vec3(0.0);
+  rayQueryEXT query;
+  for (;;) {
+    rayQueryInitializeEXT(query, RtScene, gl_RayFlagsOpaqueEXT, mask & 0xFFu, origin, t_min, R, max_t);
+    while (rayQueryProceedEXT(query)) {
+    }
+    if (rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
+      return MissResult(result, uv0, R, eye);  // nothing within reach: the map, else the game's cubemap
+    }
+    t = rayQueryGetIntersectionTEXT(query, true);
+    hit_instance = rayQueryGetIntersectionInstanceIdEXT(query, true);
+    g_rt_hit_primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, true));
+    hit_view = origin + R * t;
+    if (g_rt_holes >= hole_hops || !SeeThroughAt(hit_view, eye, hit_instance)) break;
+    ++g_rt_holes;
+    t_min = t + 0.02;
+    if (t_min >= max_t) return MissResult(result, uv0, R, eye);
+  }
+  g_rt_hit_instance = hit_instance;
+  g_rt_hit_t = t;
+  g_rt_hit_known = true;
+  g_rt_hit_view = hit_view;
+  result.reason = 41;
+
+  // Does the screen show this hit? (In front of the camera, on screen, and the screen's surface
+  // at that pixel is the hit, not something in front of it.)
+  const vec4 clip = CB._mProjection[eye] * vec4(hit_view, 1.0);
+  if (!(clip.w > 1.0e-4)) return result;
+  const vec2 hit_uv_c = (clip.xy / clip.w) * 0.5 + 0.5;
+  if (any(lessThan(hit_uv_c, vec2(0.0))) || any(greaterThanEqual(hit_uv_c, vec2(1.0)))) return result;
+  const vec2 out_size = vec2(CB._uiOutputViewportSize);
+  const ivec2 hit_texel = clamp(ivec2(hit_uv_c * out_size), ivec2(0), ivec2(out_size) - 1);
+  const float d = texelFetch(DepthSampler, hit_texel, 0).x;
+  if (d <= 0.0) return result;  // the screen shows sky there
+  const vec3 surface_ray =
+      (CB._mInvProjection[eye] * vec4((vec2(hit_texel) * CB._fOutputViewportInverseSize) * 2.0 - 1.0, 0.0, 1.0)).xyz;
+  const float surface_z = surface_ray.z / d;
+  bool borrowed = false;
+  float borrow_fade = 1.0;
+  if (abs(surface_z - hit_view.z) > 0.03 * abs(hit_view.z) + 0.03) {
+    // Hidden. gap > 0: the screen's surface is in front of the hit (view space looks down -z).
+    g_rt_screen_hidden = true;
+    const float kBorrowAnyGap = 0.1;  // m: any surface this close in front (layered clothing)
+    const float kBorrowMaxGap = 1.0;  // m: the same object up to this deep (a body, a pillar)
+    const float gap = surface_z - hit_view.z;
+    if (!(gap > 0.0) || gap > kBorrowMaxGap) return result;
+    // Where the reflection fades out anyway (screen top / edge, far away) a borrow would add
+    // nothing: skip it (and the camera ray).
+    {
+      const vec2 pre_uv = max(hit_uv_c - 0.5 * CB._fOutputViewportInverseSize, vec2(0.0));
+      const float pre_top = (uint(sp.extra.z + 0.5) & kNoTopFadeFlag) != 0u
+                                ? 1.0
+                                : clamp((CB._fBlendReflectedScreenTop_Scale * pre_uv.y)
+                                            + CB._fBlendReflectedScreenTop_Bias, 0.0, 1.0);
+      const float pre_edge =
+          smoothstep(0.0, 0.08, min(min(pre_uv.x, 1.0 - pre_uv.x), min(pre_uv.y, 1.0 - pre_uv.y)));
+      const float pre_distance = 1.0 - clamp((t / full_t - 0.6) * 2.5, 0.0, 1.0);
+      if (pre_distance * (pre_top * pre_top) * (pre_top * pre_top) * pre_edge <= 0.001) return result;
+    }
+    if (gap > kBorrowAnyGap) {
+      // The camera is the view-space origin: the first thing on its way to the hit. All
+      // instances (not the F6 probe mask): it stands for what the screen shows.
+      const float hit_distance = length(hit_view);
+      rayQueryEXT camera_query;
+      rayQueryInitializeEXT(camera_query, RtScene, gl_RayFlagsOpaqueEXT, 0xFFu, vec3(0.0),
+                            0.0, hit_view / max(hit_distance, 1.0e-4), max(hit_distance - 0.02, 0.0));
+      while (rayQueryProceedEXT(camera_query)) {
+      }
+      if (rayQueryGetIntersectionTypeEXT(camera_query, true) != gl_RayQueryCommittedIntersectionTriangleEXT
+          || rayQueryGetIntersectionInstanceIdEXT(camera_query, true) != hit_instance) {
+        return result;  // something else in front (or nothing in the scene): no colour
+      }
+      // And that is what the screen shows there: a camera hit clearly behind the screen's surface
+      // means the screen shows something the scene lacks (not built yet, dropped, not drawn as a
+      // record). One-sided, with slack for moving meshes refit a frame late.
+      const float camera_z = hit_view.z / max(hit_distance, 1.0e-4) * rayQueryGetIntersectionTEXT(camera_query, true);
+      if (camera_z < surface_z - (0.03 * abs(surface_z) + 0.08)) return result;
+    }
+    borrowed = true;
+    // A guess: less of it the deeper the hidden point lies behind what the screen shows.
+    borrow_fade = 1.0 - smoothstep(kBorrowAnyGap, kBorrowMaxGap, gap);
+  }
+
+  // On screen: the screen's colour, as the screen-space trace does.
+  const vec2 hit_uv = max(hit_uv_c - 0.5 * CB._fOutputViewportInverseSize, vec2(0.0));
+  const vec2 colour_uv = vec2(
+      fma(hit_uv.x, CB._vInputViewportScaleBias.x, CB._vInputViewportScaleBias.z),
+      fma(hit_uv.y, CB._vInputViewportScaleBias.y, CB._vInputViewportScaleBias.w));
+  if (CB._iHandleMotion != 0) {
+    const vec4 prev_hit = CB._mVsPosToPrevVsPos[eye] * vec4(hit_view, 1.0);
+    const vec2 prev_uv = hit_uv - (textureLod(BaseMotionVectors, colour_uv, 0.0).xy
+                                   * CB._vInputViewportInvScale);
+    const vec2 prev_xy = (CB._mInvPrevProjection[eye]
+                          * vec4(prev_uv.x * 2.0 - 1.0, prev_uv.y * 2.0 - 1.0, 0.0, 1.0)).xy
+                         * (-prev_hit.z);
+    const vec3 prev_normal = (CB._mVsPosToPrevVsPos[eye] * vec4(H, 0.0)).xyz;
+    const vec3 prev_origin = (CB._mVsPosToPrevVsPos[eye] * vec4(P0, 1.0)).xyz;
+    const vec3 delta = vec3(prev_xy, prev_hit.z) - prev_origin;
+    const vec3 mirrored = prev_origin + (delta - (prev_normal * (2.0 * dot(delta, prev_normal))));
+    const vec4 prev_clip = CB._mPrevProjection[eye] * vec4(mirrored, 1.0);
+    if (prev_clip.w > 0.0) {
+      result.motion = uv0 - (((prev_clip.xy * 0.5) / vec2(prev_clip.w)) + vec2(0.5));
+    }
+  }
+  const float mip = clamp(
+      log2(float(2u * CB._uiOutputViewportSize.x)
+           * (((CB._fBlurFactor * length(hit_view - P0)) * (roughness * roughness)) / max(clip.w, 1.0e-4))),
+      0.0, 10.0);
+  vec3 colour = vec3(0.0);
+  if (colour_uv.x != -1.0) colour = textureLod(ColorSampler, colour_uv, max(0.0, mip)).xyz;
+  // The game's SSR fades hits towards the screen top (its rays leave the screen there); the colour memory fills the
+  // rest. Bit 10 (Dec 4 2026 test, the floor "smoke": the rock wall's floor reflection was mostly memory): a hit
+  // checked against the depth buffer is on screen wherever it is, so it keeps its full weight.
+  const float top_fade = (uint(sp.extra.z + 0.5) & kNoTopFadeFlag) != 0u
+                             ? 1.0
+                             : clamp((CB._fBlendReflectedScreenTop_Scale * hit_uv.y)
+                                         + CB._fBlendReflectedScreenTop_Bias, 0.0, 1.0);
+  const float top_fade_sq = top_fade * top_fade;
+  const float kEdgeFadeWidth = 0.08;
+  const float edge_dist = min(min(hit_uv.x, 1.0 - hit_uv.x), min(hit_uv.y, 1.0 - hit_uv.y));
+  const float edge_fade = smoothstep(0.0, kEdgeFadeWidth, edge_dist);
+  const float distance_fade = 1.0 - clamp((t / full_t - 0.6) * 2.5, 0.0, 1.0);  // the uncapped length
+  result.color = colour;
+  result.weight = distance_fade * (top_fade_sq * top_fade_sq) * edge_fade * borrow_fade;
+  result.hit_px = hit_uv * out_size;
+  result.px_per_rad = length(hit_view - P0) / max(-hit_view.z, 1.0e-4)
+                      * 0.5 * abs(CB._mProjection[eye][1][1]) * out_size.y;
+  result.reason = borrowed ? 44 : 40;
+  // Object colours: a clearly visible hit teaches its mesh's average colour (static meshes only); not where the
+  // screen shows mostly reflection there (Dec 4 2026, detroit_rt_common MostlyReflection).
+  // With the mirror fix (Dec 5 2026, WithoutOurReflection) it learns the colour without our reflection instead.
+  if (g_learn_object && !borrowed && result.weight > 0.8 && sp.prev_centre.w > 0.5) {
+    const ivec2 learn_pix = ivec2(hit_uv * vec2(CB._uiOutputViewportSize));
+    vec3 learn = colour;
+    if (WithoutOurReflection(learn_pix, learn) || !MostlyReflection(learn_pix)) {
+      ObjectColourLearn(ObjectIdOf(hit_instance), learn);
+    }
+  }
+  return result;
+}
+
+// Colour memory counters of this invocation (summed per subgroup at the end of main()).
+uint g_memory_looked = 0u;
+uint g_memory_found = 0u;
+uint g_memory_led = 0u;
+uint g_memory_facing_away = 0u;
+bool g_memory_count = true;  // false for the look-past-characters re-trace (a ray is counted once)
+const float kObjectColourWeight = 0.75;  // how much of a reflection an object's average colour may give
+// ... and a triangle group's surface colour (ours: more local than one colour per object, still coarse
+// on big triangles: URTI v84 "a single colour per 256th of an object" gave flat patches).
+const float kSurfaceColourWeight = 0.9;
+bool g_rt_retraced = false;  // this ray was traced again past a character (TraceRay)
+bool g_rt_mirror_hit = false;  // this ray's hit is marked mostly reflection (ApplyMemory; Dec 4 2026)
+
+// The colour memory at a known hit (hidden, off screen, or the faded part of an on-screen hit). The
+// real hidden point beats a borrowed guess, as DGI's cache did.
+void ApplyMemory(inout RayResult r, vec2 uv0, uint eye, uint seed) {
+  if (!g_rt_hit_known || !MemoryLookupsOn() || (r.weight >= 0.999 && r.reason != 44)) return;
+  bool moving = false;
+  if (g_rt_hit_instance >= 0 && uint(g_rt_hit_instance) < uint(rt_instances.length())) {
+    moving = ((rt_instances[g_rt_hit_instance].custom_index_and_mask >> 24u) & 0x02u) != 0u;
+  }
+  // A hit on a triangle group marked mostly reflection (Dec 4 2026, detroit_rt_common SurfaceColourInject: the
+  // Hostage elevator's mirror walls) takes nothing learned, not even memory cells other pixels left there: what the
+  // screen showed on a mirror was its reflection, right for that view only. It stays as the trace left it (the
+  // screen's part, if any), and the rest is the game's cubemap, as with the colour memory off.
+  const uint static_id = moving ? 0u : ObjectIdOf(g_rt_hit_instance);
+  vec3 surface_colour = vec3(0.0);
+  bool mirror = false;
+  const bool surface_found = static_id != 0u && (uint(sp.extra.z + 0.5) & kSurfaceFlag) != 0u
+                             && SurfaceColourFind(static_id, g_rt_hit_primitive, surface_colour, mirror);
+  if (mirror) {
+    if (g_memory_count) g_rt_mirror_hit = true;
+    return;
+  }
+  const vec3 hit_world = (sp.inv_view * vec4(g_rt_hit_view, 1.0)).xyz;
+  const vec3 dir_world = normalize(mat3(sp.inv_view) * g_rt_dir);
+  vec3 remembered;
+  bool found;
+  bool facing_away;
+  if (g_memory_count) ++g_memory_looked;
+  const uint h0 = MemoryHash(seed ^ (MemoryRecord() * 0x9E3779B9u));
+  const uint h1 = MemoryHash(h0);
+  const uint h2 = MemoryHash(h1);
+  const vec3 jitter = (vec3(float(h0 >> 8u), float(h1 >> 8u), float(h2 >> 8u)) * (1.0 / 16777216.0) - 0.5)
+                      * float(uint(max(sp.cache2.w, 0.0) + 0.5) & 1u);  // RtPocMemoryJitter (bit 0; bit 1 the mirror fix)
+  float memory_weight = 0.0;
+  remembered = vec3(0.0);
+  found = false;
+  facing_away = false;
+  if ((uint(sp.extra.z + 0.5) & kNoMemoryCellsFlag) == 0u) {
+    memory_weight = MemoryLookup(hit_world, dir_world, length(g_rt_hit_view), moving, jitter, remembered, found,
+                                 facing_away);
+  }
+  if (found && g_memory_count) ++g_memory_found;
+  if (facing_away && g_memory_count) ++g_memory_facing_away;
+  if (!(memory_weight > 0.0)) {
+    // No usable memory cell: the hit triangle group's surface colour (URTI per-triangle colours, Dec 1
+    // off-screen work), else a static mesh's learned average colour, partly (it is one colour for the
+    // whole object), instead of nothing (the game's cubemap in the hit's shape). Not over a borrow.
+    vec3 object_colour = surface_colour;
+    const uint hit_id = !(r.weight > 0.0) ? static_id : 0u;
+    const bool surface = hit_id != 0u && surface_found;
+    if (surface || (hit_id != 0u && sp.prev_centre.w > 0.5 && ObjectColourFind(hit_id, object_colour))) {
+      r.color = object_colour;
+      r.weight = surface ? kSurfaceColourWeight : kObjectColourWeight;
+      r.reason = surface ? 48 : 47;
+      if (CB._iHandleMotion != 0) r.motion = ReflectionMotion(uv0, g_rt_p0, g_rt_half, g_rt_hit_view);
+      const vec4 clip = CB._mProjection[eye] * vec4(g_rt_hit_view, 1.0);
+      r.hit_px = clip.w > 0.0 ? ((clip.xy / clip.w) * 0.5 + 0.5) * vec2(CB._uiOutputViewportSize) : vec2(-1.0e4);
+    }
+    return;
+  }
+  const float screen_weight = r.weight;
+  bool leads;
+  if (r.reason == 44) {
+    const float borrow_part = (1.0 - memory_weight) * screen_weight;
+    const float total = memory_weight + borrow_part;
+    r.color = (remembered * memory_weight + r.color * borrow_part) / total;
+    r.weight = total;
+    leads = memory_weight > borrow_part;
+  } else {
+    const float added = (1.0 - screen_weight) * memory_weight;
+    const float total = screen_weight + added;
+    r.color = (r.color * screen_weight + remembered * added) / total;
+    r.weight = total;
+    leads = added > screen_weight;
+  }
+  if (!leads) return;
+  if (g_memory_count) ++g_memory_led;
+  r.reason = 46;
+  // Motion and pairing position from the hit itself (the screen gave none, or less).
+  if (CB._iHandleMotion != 0) r.motion = ReflectionMotion(uv0, g_rt_p0, g_rt_half, g_rt_hit_view);
+  const vec4 clip = CB._mProjection[eye] * vec4(g_rt_hit_view, 1.0);
+  r.hit_px = clip.w > 0.0 ? ((clip.xy / clip.w) * 0.5 + 0.5) * vec2(CB._uiOutputViewportSize) : vec2(-1.0e4);
+}
+
+// One reflection ray of a pixel: generate it, trace it, the colour memory, then (RT_AIM) let the
+// aimed cubemap fill what is left on a static-mesh hit ("aim everything", rt_jobs.flags bit 1, fills
+// every static hit: a check that aimed colours line up with the screen's).
+RayResult TraceRay(ivec2 pix, int slice, ivec2 noise_pix, vec3 N, float roughness) {
+  RayResult result;
+  result.color = vec3(0.0);
+  result.weight = 0.0;
+  result.motion = vec2(1024.0);
+  result.hit_px = vec2(-1.0e4);
+  result.reason = 11;
+  result.px_per_rad = 0.0;
+  g_rt_hit_known = false;
+  g_rt_mirror_hit = false;
+  g_rt_screen_hidden = false;
+
+  const uint eye = CB._uEyeIndex;
+  const vec2 uv0 = vec2(pix) * CB._fOutputViewportInverseSize;
+  const vec2 ndc0 = uv0 * 2.0 - 1.0;
+  const vec3 view_ray = (CB._mInvProjection[eye] * vec4(ndc0, 0.0, 1.0)).xyz;
+  vec3 H;
+  vec3 R;
+  GenerateRay(noise_pix, slice, N, roughness, view_ray, H, R);
+  const float depth0 = texelFetch(DepthSampler, pix, 0).x;
+  if (depth0 <= 0.0) return result;  // sky
+  const vec3 P0 = view_ray * (1.0 / depth0);
+  const uint memory_seed = MemoryHash(uint(pix.x) | (uint(pix.y) << 16u)) ^ (uint(slice) * 0x85EBCA6Bu)
+                           ^ (uint(noise_pix.x) * 0xC2B2AE35u);
+  g_rt_retraced = false;
+  RayResult r = TraceRayRt(uv0, P0, N, H, R, roughness, eye, rt_jobs.ray_mask);
+  ApplyMemory(r, uv0, eye, memory_seed);
+  // A moving mesh (a character) hit where the screen does not show it and the memory has no colour
+  // for it (its colours are kept 45 records only): it would leave a hole in its shape, where the
+  // game's cubemap shows through (Dec 1 test 2: pieces of baked pod rings in android shapes). Look past
+  // moving meshes instead: the same ray against the static scene only (sp.prev_centre.y).
+  if (sp.prev_centre.y > 0.5 && g_rt_hit_known && !(r.weight > 0.0) && g_rt_hit_instance >= 0
+      && uint(g_rt_hit_instance) < uint(rt_instances.length())
+      && ((rt_instances[g_rt_hit_instance].custom_index_and_mask >> 24u) & 0x02u) != 0u
+      && (rt_jobs.ray_mask & 0x01u) != 0u) {
+    r = TraceRayRt(uv0, P0, N, H, R, roughness, eye, rt_jobs.ray_mask & 0x01u);
+    g_memory_count = false;
+    ApplyMemory(r, uv0, eye, memory_seed);
+    g_memory_count = true;
+    g_rt_retraced = true;
+  }
+#if RT_AIM
+  const bool aim_everything = (rt_jobs.flags & 2u) != 0u;
+  if (!g_rt_hit_known || (r.weight >= 0.999 && !aim_everything)) return r;
+  if (g_rt_hit_instance < 0 || uint(g_rt_hit_instance) >= uint(rt_instances.length())) return r;
+  if (((rt_instances[g_rt_hit_instance].custom_index_and_mask >> 24u) & 0x02u) != 0u) return r;  // moving
+  float coverage;
+  const vec3 aimed = RtAimedCubemap(g_rt_p0, g_rt_hit_view, roughness, coverage);
+  if (!(coverage > 0.0)) return r;
+  // main() multiplies every colour by the reflection intensity (sp.extra.y): the aimed light is
+  // the game's cubemap, so it is divided by it here.
+  const vec3 aimed_colour = aimed / max(sp.extra.y, 1.0e-4);
+  const float kept = aim_everything ? 0.0 : r.weight;
+  const float fill = 1.0 - kept;
+  r.color = r.color * kept + aimed_colour * fill;
+  r.weight = 1.0;
+  if (fill > kept) {
+    r.reason = 45;
+    if (CB._iHandleMotion != 0) r.motion = ReflectionMotion(uv0, g_rt_p0, g_rt_half, g_rt_hit_view);
+    const vec4 clip = CB._mProjection[eye] * vec4(g_rt_hit_view, 1.0);
+    if (clip.w > 0.0) r.hit_px = ((clip.xy / clip.w) * 0.5 + 0.5) * vec2(CB._uiOutputViewportSize);
+  }
+#endif
+  return r;
+}
+
+// RT GI probe (Dec 2, rt_jobs.flags bit 4; log only): would diffuse rays find a colour? NVIDIA Kickstart RT's GI
+// (Reflection_GI_rt.hlsli) traces one cosine-weighted ray per pixel and takes the hit's light from its cache of
+// the lit screen (ours: the screen, the colour memory, object / surface colours, the sky map). One pixel per 8x8
+// (moving each frame), any surface with depth (the reflection pass's early outs come after this): one cosine ray
+// around the depth-built normal, full reach, coloured as a reflection ray is; the outcome is counted (words 58-65).
+void GiProbe(ivec2 pix) {
+  const uint record = MemoryRecord();
+  if ((uint(pix.x) & 7u) != ((record + 3u) & 7u) || (uint(pix.y) & 7u) != ((record >> 3u) & 7u)) return;
+  const float depth0 = texelFetch(DepthSampler, pix, 0).x;
+  if (!(depth0 > 0.0)) return;
+  vec3 n;
+  if (!RebuiltViewNormal(pix, n)) return;
+  const uint eye = CB._uEyeIndex;
+  const vec2 uv0 = vec2(pix) * CB._fOutputViewportInverseSize;
+  const vec3 view_ray = (CB._mInvProjection[eye] * vec4(uv0 * 2.0 - 1.0, 0.0, 1.0)).xyz;
+  const vec3 P0 = view_ray * (1.0 / depth0);
+  const uint h = MemoryHash((uint(pix.x) | (uint(pix.y) << 16u)) ^ (record * 0x9E3779B9u));
+  const float u1 = float(h & 0xFFFFu) / 65536.0;
+  const float u2 = float(h >> 16u) / 65536.0;
+  const float s = n.z >= 0.0 ? 1.0 : -1.0;
+  const float a = -1.0 / (s + n.z);
+  const float c = n.x * n.y * a;
+  const vec3 t = vec3(1.0 + s * n.x * n.x * a, s * c, -s * n.x);
+  const vec3 b = vec3(c, s + n.y * n.y * a, -n.y);
+  const float radius = sqrt(u2);
+  const float phi = 6.28318530718 * u1;
+  const vec3 R = normalize(t * (cos(phi) * radius) + b * (sin(phi) * radius) + n * sqrt(max(1.0 - u2, 0.0)));
+  const vec3 V = normalize(-P0);
+  const vec3 H = normalize(R + V);
+  const bool learn = g_learn_object;
+  const bool count = g_memory_count;
+  g_learn_object = false;
+  g_memory_count = false;
+  RayResult r = TraceRayRt(uv0, P0, n, H, R, 0.0, eye, rt_jobs.ray_mask);
+  ApplyMemory(r, uv0, eye, h);
+  g_memory_count = count;
+  g_learn_object = learn;
+  uint word = 62u;
+  if (!(r.weight > 0.0)) {
+    word = g_rt_hit_known ? 63u : 64u;
+  } else if (r.reason == 40 || r.reason == 44) {
+    word = 58u;
+  } else if (r.reason == 46) {
+    word = 59u;
+  } else if (r.reason == 47 || r.reason == 48) {
+    word = 60u;
+  } else if (r.reason == 49) {
+    word = 61u;
+  }
+  atomicAdd(rt_memory_stats[kRtFrameStats + word], 1u);
+  atomicAdd(rt_memory_stats[kRtFrameStats + 65u], 1u);
+}
+
+// Writes this pixel's denoiser guide (only while the denoiser runs). Normals go to world space
+// when the camera is known, so the denoiser can compare them with last frame's when the camera turns.
+void StoreDenoiseGuide(ivec2 thread, ivec2 pix, vec3 normal_view, float roughness, bool surface) {
+  if (sp.denoise.x < 0.5 || any(greaterThanEqual(thread, imageSize(DenoiseGuide)))) return;
+  float depth = 0.0;
+  vec3 position;
+  if (surface && ViewPositionAt(pix, position)) depth = abs(position.z);
+  vec3 n = normal_view;
+  if (sp.denoise2.x > 0.5) n = mat3(sp.inv_view) * n;
+  imageStore(DenoiseGuide, thread, vec4(n, roughness));
+  imageStore(DenoiseDepth, thread, vec4(depth, 0.0, 0.0, 0.0));
+}
+
+// Writes a traced pixel that reflects nothing: colour and alpha 0 (or a why-map colour), the game's
+// "written" tag, no pair flag, no motion.
+void StoreEmpty(ivec2 thread, ivec2 pix, vec4 debug_colour, bool debug, vec3 normal, float roughness) {
+  const vec4 out_colour = debug ? debug_colour : vec4(0.0);
+  const uint green = ((packHalf2x16(vec2(out_colour.y, 0.0)) & 65535u) & 65534u) | 1u;
+  const uint alpha = (packHalf2x16(vec2(out_colour.w, 0.0)) & 65535u) & 65534u;
+  imageStore(ReflectedColor, thread,
+             vec4(out_colour.x, unpackHalf2x16(green).x, out_colour.z, unpackHalf2x16(alpha).x));
+  if (CB._iHandleMotion != 0) imageStore(ReflectionMotionVectorTex, thread, vec4(1024.0, 1024.0, 0.0, 0.0));
+  StoreDenoiseGuide(thread, pix, normal, roughness, true);
+}
+
+// The reflection pass's entry point. RT_NO_MAIN: shaders that use this file's functions with their own
+// main (detroit_rt_gi, Dec 2).
+#ifndef RT_NO_MAIN
+void main() {
+  const ivec2 thread = ivec2(gl_GlobalInvocationID.xy);
+  if (gl_GlobalInvocationID.x >= CB._uiOutputViewportSize.x
+      || gl_GlobalInvocationID.y >= CB._uiOutputViewportSize.y) {
+    return;
+  }
+
+  ivec2 pix = thread;
+  if (CB._iCheckerBoarded != 0) {
+    pix.x = (thread.x * 2) + ((thread.y ^ CB._iFrameIndex) & 1);
+  }
+  // Split view: the left part already holds SSSR's or the game's result.
+  if (kRtSplitPercent > 0 && float(pix.x) < float(kRtSplitPercent) * 0.01 * float(CB._uiOutputViewportSize.x)) {
+    return;
+  }
+  const ivec2 spec_pix = ivec2((vec2(((pix * ivec2(2)) * CB._iScaleNeo4k.xy) + CB._iInputViewportOrigin)
+                                + vec2(0.5)) * CB._fUpscalingFactor);
+
+  // Edge fringe fade (disabled in practice, kept for fidelity).
+  float fringe = 1.0;
+  if (CB._iSideFringe != 0) {
+    fringe = clamp(float(pix.x - CB._iSideFringe) * CB._fInvSideFringeTransitionDist, 0.0, 1.0)
+             * (1.0 - clamp(float(uint(pix.x) - ((CB._uiOutputViewportSize.x - uint(CB._iSideFringe))
+                                                 - uint(CB._iSideFringeTransitionDist)))
+                                * CB._fInvSideFringeTransitionDist, 0.0, 1.0));
+  }
+  if (CB._iTopFringe != 0) {
+    fringe *= clamp(float((CB._uiOutputViewportSize.y - uint(CB._iTopFringe)) - uint(pix.y))
+                        * CB._fInvTopFringeTransitionDist, 0.0, 1.0);
+  }
+  if (CB._iVisualizeFringe != 0) {
+    imageStore(ReflectedColor, thread, vec4(fringe, fringe, fringe, 0.0));
+    if (CB._iHandleMotion != 0) imageStore(ReflectionMotionVectorTex, thread, vec4(1024.0, 1024.0, 0.0, 0.0));
+    StoreDenoiseGuide(thread, pix, vec3(0.0, 0.0, 1.0), 1.0, false);
+    return;
+  }
+
+  g_spec_pix = spec_pix;
+  if ((rt_jobs.flags & 16u) != 0u) GiProbe(pix);  // RT GI probe (Dec 2, log only)
+  const vec4 specular = texelFetch(SpecularColor, spec_pix, 0);
+  bool valid = fringe != 0.0;
+  bool unflagged_ok = false;
+  vec3 normal = vec3(0.0, 0.0, 1.0);
+  float roughness = 1.0;
+  if (valid) {
+    const uvec4 gathered = textureGather(
+        NormalSSRSampler,
+        ((vec2(spec_pix) + vec2(0.5)) * (0.5 * CB._fUpscalingInvFactor)) * CB._fInputTexelSize);
+    const bool any_flag = (((gathered.x | gathered.y) | gathered.z | gathered.w) & kFlagMask) != 0u;
+    if (any_flag) {
+      normal = DecodeNormal(SelectNormalWord(gathered));
+      roughness = specular.w;
+    } else if (sp.extra.w > 0.5 && (specular.x != 0.0 || specular.y != 0.0 || specular.z != 0.0)) {
+      // A pixel the game did not flag for SSR ("RtPocUnflagged"): normal rebuilt from depth, the
+      // game's roughness. Pixels without a specular colour (sky, foliage, skin) are skipped: the
+      // game gives them no specular reflection at all.
+      vec3 rebuilt;
+      if (RebuiltViewNormal(pix, rebuilt)) {
+        normal = rebuilt;
+        // Dec 2 2026: the game's own normal-mapped normal where it roughly agrees with the depth-built one (as
+        // detroit_sssr_trace; the GI's rule, dot > 0.3).
+        const uint word = UnflaggedNormalWord(gathered);
+        if (word != 0u) {
+          const vec3 game_normal = DecodeNormal(word);
+          if (!any(isnan(game_normal)) && !any(isinf(game_normal)) && dot(game_normal, rebuilt) > 0.3) {
+            normal = normalize(game_normal);
+          }
+        }
+        roughness = specular.w;
+        unflagged_ok = true;
+      }
+    }
+    valid = any_flag || unflagged_ok;
+  }
+  const int debug_view = int(sp.trace.w + 0.5);
+  if (!valid || CB._iEnableSSR == 0) {
+    // Why map: red = not traced (no SSR normal at this pixel).
+    imageStore(ReflectedColor, thread, debug_view == 3 ? vec4(1.0, 0.0, 0.0, 1.0) : vec4(0.0));
+    if (CB._iHandleMotion != 0) imageStore(ReflectionMotionVectorTex, thread, vec4(512.0, 512.0, 0.0, 0.0));
+    StoreDenoiseGuide(thread, pix, vec3(0.0, 0.0, 1.0), 1.0, false);
+    return;
+  }
+  if (!unflagged_ok && specular.x == 0.0 && specular.y == 0.0 && specular.z == 0.0) {
+    // Why map: dark grey = flagged but no specular colour. (Written untagged, as DGI's SSSR trace does.)
+    imageStore(ReflectedColor, thread, debug_view == 3 ? vec4(0.03, 0.03, 0.03, 1.0) : vec4(0.0));
+    if (CB._iHandleMotion != 0) imageStore(ReflectionMotionVectorTex, thread, vec4(1024.0, 1024.0, 0.0, 0.0));
+    StoreDenoiseGuide(thread, pix, normal, roughness, true);
+    return;
+  }
+  if (roughness >= 0.8) {
+    // Rough enough that the reflection fades out completely (roughness_fade below is 0 from
+    // roughness 0.8): write what a traced pixel with zero weight writes, without the rays.
+    // Why map: purple = too rough.
+    StoreEmpty(thread, pix, vec4(0.35, 0.0, 0.6, 1.0), debug_view == 3, normal, roughness);
+    return;
+  }
+
+  // At least two rays: the game's bilateral upsample (a later pass) relies on a coherence flag
+  // computed from the first two rays; see pair_flag below.
+  const int ray_count = clamp(int(sp.trace.z + 0.5), 2, 16);
+  vec3 sum_colour = vec3(0.0);
+  float sum_weight = 0.0;
+  vec2 motion = vec2(1024.0);
+  float best_weight = 0.0;
+  // The game sets bit 0 of the reflection alpha when its first two rays both hit within one
+  // pixel of each other. The upsample pass blends 75% towards the neighbourhood average for
+  // flagged pixels and otherwise picks a min/max sample by pixel parity; never setting the
+  // flag leaves broken, line-like reflections on smooth surfaces.
+  bool pair_flag = false;
+  vec2 first_hit_px = vec2(0.0);
+  float first_weight = 0.0;
+  int first_reason = 99;
+  bool first_ghost = false;  // the first ray hit a ghost (remembered scenery) ...
+  bool first_near = false;   // ... within 2 cm of its start (a copy of the surface itself?)
+  bool first_moving = false;     // the first ray ended on a moving mesh (a character, cloth)
+  uint first_moving_kind = 0u;   // ... what this frame did to its structure (job flag bits 24-26; 0 unknown)
+  bool first_retraced = false;   // the first ray was traced again past a character it could not colour
+  bool first_holes = false;      // the first ray stepped through a see-through hit (SeeThroughAt)
+  bool first_capped = false;     // the first ray's luminance was held to the highlight cap
+  bool first_mirror = false;     // the first ray's hit is marked mostly reflection (Dec 4 2026)
+  bool first_hidden = false;     // the depth check found something else in front of the first ray's hit
+  // Highlight cap (source check, Dec 1: URTI caps reflected luminance "so no isolated white sparks
+  // appear"; it gives no value, so the rule here is ours): on rough surfaces (from roughness 0.1, fully
+  // from 0.3) one ray's luminance is held to sp.extra.x times the screen's average (the game's colour
+  // pyramid's smallest level, 3 x 3 points across the view). Reflection colours are unexposed and the
+  // game's exposure changes per scene, so a fixed number would not do. Mirrors are left alone.
+  float cap_luminance = 0.0;
+  float pyramid_luminance = 0.0;  // the cap's base (pop finder word 244)
+  if (sp.extra.x > 0.0 && roughness > 0.1) {
+    const int levels = textureQueryLevels(ColorSampler);
+    if (levels >= 4) {
+      vec3 average = vec3(0.0);
+      for (int gy = 0; gy < 3; ++gy) {
+        for (int gx = 0; gx < 3; ++gx) {
+          const vec2 view_uv = (vec2(float(gx), float(gy)) + 0.5) / 3.0;
+          const vec2 tex_uv = vec2(fma(view_uv.x, CB._vInputViewportScaleBias.x, CB._vInputViewportScaleBias.z),
+                                   fma(view_uv.y, CB._vInputViewportScaleBias.y, CB._vInputViewportScaleBias.w));
+          average += max(textureLod(ColorSampler, tex_uv, float(levels - 1)).rgb, vec3(0.0));
+        }
+      }
+      const float average_luminance = dot(average / 9.0, vec3(0.2126, 0.7152, 0.0722));
+      pyramid_luminance = average_luminance;
+      if (average_luminance > 0.0 && !isinf(average_luminance)) {
+        cap_luminance = sp.extra.x * average_luminance / max(smoothstep(0.1, 0.3, roughness), 1.0e-3);
+      }
+    }
+  }
+  // Adaptive sampling: pixels whose first rays disagree (some hit, some miss: silhouette edges,
+  // where per-pixel noise shows up as saw-teeth) get up to kExtraRays more rays; not on unflagged
+  // pixels nor from roughness 0.4 (blurred reflections have no hard edges to smooth).
+  const int kExtraRays = (unflagged_ok || roughness >= 0.4) ? 0 : 4;
+  // Near-mirror shortcut: with two rays, the second is skipped when it could not land more than a
+  // pixel from the first (see below).
+  bool reuse_first = false;
+  RayResult first_result;
+  const int noise_slices = max(textureSize(BlueNoiseMultiRaysGGXSampler, 0).z, 1);
+  int total_rays = ray_count;
+  int hit_rays = 0;
+  // RT specular occlusion (Dec 2, rt_jobs.flags bit 2; radius in decimetres in bits 8-15): a ray that hits
+  // something within the radius but finds no colour for it would leave the game's cubemap at full strength
+  // there (light leaking under furniture, in corners). Specular occlusion is the visibility of the reflection
+  // lobe (Lagarde & de Rousiers 2014, Jimenez et al. 2016 GTSO estimate it from AO); here the reflection rays,
+  // GGX-sampled, measure it directly: such a ray counts as black with RTAO's linear falloff (1 at the start,
+  // 0 at the radius; ours), so the cubemap's share shrinks by the blocked part of the lobe.
+  const bool spec_occ = (rt_jobs.flags & 4u) != 0u;
+  const float spec_occ_radius = max(float((rt_jobs.flags >> 8u) & 255u) * 0.1, 0.2);
+  float spec_occ_sum = 0.0;
+  for (int ray = 0; ray < ray_count + kExtraRays; ++ray) {
+    if (ray == ray_count) {
+      if (hit_rays == 0 || hit_rays == ray_count) break;  // coherent: no refinement needed
+      total_rays = ray_count + kExtraRays;
+    }
+    const int wrap = ray / noise_slices;
+    const bool reused = ray == 1 && reuse_first;
+    // Object colours are taught by the first ray of one pixel in 64 per frame (a different one each
+    // frame), enough for an average and few writes.
+    const uint learn_record = MemoryRecord();
+    g_learn_object = ray == 0 && (uint(pix.x) & 7u) == (learn_record & 7u)
+                     && (uint(pix.y) & 7u) == ((learn_record >> 3u) & 7u);
+    const RayResult r = reused ? first_result
+                               : TraceRay(pix, ray % noise_slices, pix + ivec2(13 * wrap, 7 * wrap), normal, roughness);
+    if (r.weight > 0.0) ++hit_rays;
+    if (ray == 0) {
+      first_hit_px = r.hit_px;
+      first_weight = r.weight;
+      first_reason = r.reason;
+      first_ghost = g_rt_hit_known && g_rt_hit_instance >= 0 && uint(g_rt_hit_instance) >= rt_jobs.job_count;
+      first_near = first_ghost && g_rt_hit_t < 0.02;
+      first_moving = g_rt_hit_known && g_rt_hit_instance >= 0 && uint(g_rt_hit_instance) < uint(rt_instances.length())
+                     && ((rt_instances[g_rt_hit_instance].custom_index_and_mask >> 24u) & 0x02u) != 0u;
+      first_moving_kind = first_moving && uint(g_rt_hit_instance) < rt_jobs.job_count
+                                  && uint(g_rt_hit_instance) < uint(rt_jobs.entries.length())
+                              ? ((rt_jobs.entries[g_rt_hit_instance].w >> 24u) & 7u)
+                              : 0u;
+      first_retraced = g_rt_retraced;
+      first_mirror = g_rt_mirror_hit;
+      first_hidden = g_rt_screen_hidden;
+      first_holes = g_rt_holes > 0;
+      if (ray_count == 2) {
+        // GGX sampling turns a ray by at most ~2 * atan(4.36 * roughness^2) from the mirror
+        // direction (half-vector samples stay within 5-95 %). Below roughness 0.007 both rays
+        // ARE the mirror ray; otherwise, if this ray took the screen's colour and the second
+        // could not land more than a pixel away, the second ray would only repeat it: count this
+        // one twice (same colour, weight and "rays agree" flag the two rays would give).
+        const float spread = 2.0 * atan(4.36 * roughness * roughness);
+        reuse_first = roughness <= 0.007 || (r.reason == 40 && r.weight > 0.0 && spread * r.px_per_rad < 1.0);
+        first_result = r;
+      }
+    } else if (ray == 1) {
+      const vec2 d = first_hit_px - r.hit_px;
+      pair_flag = first_weight != 0.0 && r.weight != 0.0 && dot(d, d) <= 1.0;
+    }
+    vec3 ray_colour = r.color;
+    if (cap_luminance > 0.0) {
+      const float luminance = dot(max(ray_colour, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+      if (luminance > cap_luminance) {
+        ray_colour *= cap_luminance / luminance;
+        if (ray == 0) first_capped = true;
+      }
+    }
+    sum_colour += ray_colour * r.weight;
+    sum_weight += r.weight;
+    if (spec_occ && !(r.weight > 0.0) && g_rt_hit_known) {
+      const float blocked = clamp(1.0 - (g_rt_hit_t - 0.05) / (spec_occ_radius - 0.05), 0.0, 1.0);
+      sum_weight += blocked;  // black: no colour added
+      spec_occ_sum += blocked;
+    }
+    if (r.weight > best_weight) {
+      best_weight = r.weight;
+      motion = r.motion;
+    }
+  }
+
+  const float inv_weight = sum_weight != 0.0 ? 1.0 / sum_weight : 0.0;
+  vec3 colour = sum_colour * inv_weight;
+  const float roughness_fade = 1.0 - clamp((roughness - 0.5) * 3.3333332538604736328125, 0.0, 1.0);
+  const float alpha = (sum_weight / float(total_rays)) * roughness_fade;
+  colour = max(colour, vec3(0.0)) * sp.extra.y;
+  // Last line of defence: a NaN/Inf here would poison the game's exposure and
+  // turn the whole screen white.
+  float safe_alpha = alpha;
+  if (any(isnan(colour)) || any(isinf(colour)) || isnan(safe_alpha) || isinf(safe_alpha)) {
+    colour = vec3(0.0);
+    safe_alpha = 0.0;
+  }
+  colour = min(colour, vec3(60000.0));
+  // This frame's pop-finder sums (the real reflection, whatever the debug view shows).
+  const float frame_alpha = safe_alpha;
+  const float frame_brightness = min(dot(colour, vec3(0.2126, 0.7152, 0.0722)) * safe_alpha, 16.0);
+
+  if ((rt_jobs.flags & 8u) != 0u) {
+    // Specular occlusion view (the F3 set): magenta = the share of the lobe the occlusion took.
+    colour = vec3(1.0, 0.0, 1.0) * (spec_occ_sum / float(total_rays));
+  } else if (debug_view == 1) {
+    colour = vec3(safe_alpha);
+  } else if (debug_view == 3) {
+    // Why map: the first ray's outcome (see WhyColour); red / purple / dark grey come from the early outs.
+    colour = WhyColour((first_reason == 40 || first_reason == 44) && first_weight < 0.5 ? 43 : first_reason);
+  } else if (debug_view == 4) {
+    // Where the first ray landed: red = hit x, green = hit y (0..1 of the screen), blue constant.
+    colour = first_weight > 0.0
+                 ? vec3(first_hit_px / vec2(CB._uiOutputViewportSize), 0.25)
+                 : vec3(0.0);
+  }
+  const float out_alpha = (debug_view == 3 || (rt_jobs.flags & 8u) != 0u) ? 1.0 : safe_alpha;
+  if (any(isnan(motion)) || any(isinf(motion))) motion = vec2(1024.0);  // invalid = no reprojection
+  const vec4 packed_out = (CB._iDisplaySSRAlpha != 0 ? vec4(out_alpha, out_alpha, out_alpha, out_alpha)
+                                                     : vec4(colour, out_alpha))
+                          * fringe;
+  // The game tags every written pixel in the lowest mantissa bit of green and sets the
+  // lowest mantissa bit of alpha for paired (coherent) rays.
+  const uint alpha_bits = ((packHalf2x16(vec2(packed_out.w, 0.0)) & 65535u) & 65534u)
+                          | (pair_flag ? 1u : 0u);
+  const uint green_bits = ((packHalf2x16(vec2(packed_out.y, 0.0)) & 65535u) & 65534u) | 1u;
+  imageStore(ReflectedColor, thread,
+             vec4(packed_out.x, unpackHalf2x16(green_bits).x, packed_out.z,
+                  unpackHalf2x16(alpha_bits).x));
+  if (CB._iHandleMotion != 0) imageStore(ReflectionMotionVectorTex, thread, vec4(motion, 0.0, 0.0));
+  StoreDenoiseGuide(thread, pix, normal, roughness, true);
+  // Colour memory counters (only traced pixels get here): one atomic per subgroup.
+  const uvec4 counts = subgroupAdd(uvec4(g_memory_looked, g_memory_found, g_memory_led, g_memory_facing_away));
+  if (subgroupElect() && any(notEqual(counts, uvec4(0u)))) {
+    atomicAdd(rt_memory_stats[4], counts.x);
+    atomicAdd(rt_memory_stats[5], counts.y);
+    atomicAdd(rt_memory_stats[6], counts.z);
+    atomicAdd(rt_memory_stats[7], counts.w);
+  }
+  // This frame's counters (rt_poc.cpp reads them per frame to find one-frame pops; see
+  // detroit_rt_common.glsli kRtFrameStats). One atomic per non-zero sum per subgroup. A workgroup
+  // lies in one tile (by its position in the dispatch), so every subgroup does too.
+  const uvec4 outcome_a = subgroupAdd(uvec4(1u, first_reason == 40 ? 1u : 0u, first_reason == 44 ? 1u : 0u,
+                                            first_reason == 46 ? 1u : 0u));
+  const uvec4 outcome_b = subgroupAdd(uvec4(first_reason == 45 ? 1u : 0u, first_reason == 41 ? 1u : 0u,
+                                            first_reason == 42 ? 1u : 0u, first_ghost ? 1u : 0u));
+  const uint near_hits = subgroupAdd(first_near ? 1u : 0u);
+  // RT specular occlusion (Dec 2): pixels it dimmed and by how much (words 56 / 57).
+  const uvec2 spec_occ_counts =
+      subgroupAdd(uvec2(spec_occ_sum > 0.0 ? 1u : 0u, uint(clamp(spec_occ_sum / float(total_rays), 0.0, 1.0) * 255.0 + 0.5)));
+  if (subgroupElect() && spec_occ_counts.x != 0u) {
+    atomicAdd(rt_memory_stats[kRtFrameStats + 56u], spec_occ_counts.x);
+    atomicAdd(rt_memory_stats[kRtFrameStats + 57u], spec_occ_counts.y);
+  }
+  const uvec2 character_rays = subgroupAdd(uvec2(first_moving ? 1u : 0u, first_retraced ? 1u : 0u));
+  const uint object_coloured = subgroupAdd(first_reason == 47 ? 1u : 0u);
+  const uvec2 source_check_rays = subgroupAdd(uvec2(first_holes ? 1u : 0u, first_capped ? 1u : 0u));
+  const uint surface_coloured = subgroupAdd(first_reason == 48 ? 1u : 0u);
+  const uint map_coloured = subgroupAdd(first_reason == 49 ? 1u : 0u);
+  const uint mirror_hits = subgroupAdd(first_mirror ? 1u : 0u);
+  const vec2 tile_sums = subgroupAdd(vec2(frame_alpha * 255.0, frame_brightness * 64.0));
+  // Per tile (words kRtFrameTileWords + kRtFrameTileStride x tile, detroit_rt_common.glsli).
+  // (Dec 4 2026 night: words 2 / 3 / 6 counted reasons 44 and 45-46 until this fix, not the memory (46) and the
+  // uncoloured hits (41, 42) their labels said.)
+  const uvec4 tile_rays = subgroupAdd(uvec4(1u, first_reason == 40 ? 1u : 0u, first_reason == 46 ? 1u : 0u,
+                                            (first_reason == 41 || first_reason == 42) ? 1u : 0u));
+  const vec4 tile_split = subgroupAdd(vec4(first_moving ? 1.0 : 0.0, first_reason == 40 ? frame_brightness * 64.0 : 0.0,
+                                           first_reason == 46 ? frame_brightness * 64.0 : 0.0,
+                                           first_moving ? frame_brightness * 64.0 : 0.0));
+  // Dec 4 2026 night (the frozen-camera pops): the game's own image at this pixel (its screen colour, as a screen hit
+  // reads it), and whether the first ray's hit failed the depth check.
+  float own_brightness = 0.0;
+  {
+    const vec2 own_uv = vec2(pix) * CB._fOutputViewportInverseSize;
+    const vec2 own_colour_uv = vec2(fma(own_uv.x, CB._vInputViewportScaleBias.x, CB._vInputViewportScaleBias.z),
+                                    fma(own_uv.y, CB._vInputViewportScaleBias.y, CB._vInputViewportScaleBias.w));
+    if (own_colour_uv.x != -1.0) {
+      const float own = dot(max(textureLod(ColorSampler, own_colour_uv, 0.0).xyz, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+      own_brightness = isnan(own) || isinf(own) ? 16.0 : min(own, 16.0);
+    }
+  }
+  const vec4 tile_more = subgroupAdd(vec4(own_brightness * 64.0, first_hidden ? 1.0 : 0.0, first_ghost ? 1.0 : 0.0,
+                                          (first_reason == 47 || first_reason == 48 || first_reason == 49) ? 1.0 : 0.0));
+  const float pyramid_max = subgroupMax(isnan(pyramid_luminance) || isinf(pyramid_luminance) ? 0.0 : pyramid_luminance);
+  // Dec 4 2026 night (every fourth frame while walking, a moving mesh's share of a tile jumps for one frame): the
+  // first rays that ended on a moving mesh, by what this frame did to its structure (detroit_rt_common.glsli 12-14).
+  const uvec3 tile_movers = subgroupAdd(uvec3(first_moving_kind == 1u ? 1u : 0u, first_moving_kind == 2u ? 1u : 0u,
+                                              first_moving_kind == 4u ? 1u : 0u));
+  if (subgroupElect()) {
+    const uvec2 groups = max(gl_NumWorkGroups.xy, uvec2(1u));
+    const uint tile = min(gl_WorkGroupID.y * 4u / groups.y, 3u) * 4u + min(gl_WorkGroupID.x * 4u / groups.x, 3u);
+    const uint base = kRtFrameStats;
+    if (outcome_a.x != 0u) atomicAdd(rt_memory_stats[base + 1u], outcome_a.x);
+    if (outcome_a.y != 0u) atomicAdd(rt_memory_stats[base + 2u], outcome_a.y);
+    if (outcome_a.z != 0u) atomicAdd(rt_memory_stats[base + 3u], outcome_a.z);
+    if (outcome_a.w != 0u) atomicAdd(rt_memory_stats[base + 4u], outcome_a.w);
+    if (outcome_b.x != 0u) atomicAdd(rt_memory_stats[base + 5u], outcome_b.x);
+    if (outcome_b.y != 0u) atomicAdd(rt_memory_stats[base + 6u], outcome_b.y);
+    if (outcome_b.z != 0u) atomicAdd(rt_memory_stats[base + 7u], outcome_b.z);
+    if (outcome_b.w != 0u) atomicAdd(rt_memory_stats[base + 8u], outcome_b.w);
+    if (near_hits != 0u) atomicAdd(rt_memory_stats[base + 9u], near_hits);
+    if (character_rays.x != 0u) atomicAdd(rt_memory_stats[base + 10u], character_rays.x);
+    if (character_rays.y != 0u) atomicAdd(rt_memory_stats[base + 11u], character_rays.y);
+    if (object_coloured != 0u) atomicAdd(rt_memory_stats[base + 44u], object_coloured);
+    if (source_check_rays.x != 0u) atomicAdd(rt_memory_stats[base + 45u], source_check_rays.x);
+    if (source_check_rays.y != 0u) atomicAdd(rt_memory_stats[base + 46u], source_check_rays.y);
+    if (surface_coloured != 0u) atomicAdd(rt_memory_stats[base + 48u], surface_coloured);
+    if (map_coloured != 0u) atomicAdd(rt_memory_stats[base + 52u], map_coloured);
+    if (mirror_hits != 0u) atomicAdd(rt_memory_stats[base + 79u], mirror_hits);
+    const uint alpha_sum = uint(tile_sums.x + 0.5);
+    const uint brightness_sum = uint(tile_sums.y + 0.5);
+    if (alpha_sum != 0u) atomicAdd(rt_memory_stats[base + 12u + tile], alpha_sum);
+    if (brightness_sum != 0u) atomicAdd(rt_memory_stats[base + 28u + tile], brightness_sum);
+    const uint tw = base + kRtFrameTileWords + kRtFrameTileStride * tile;
+    if (tile_rays.x != 0u) atomicAdd(rt_memory_stats[tw], tile_rays.x);
+    if (tile_rays.y != 0u) atomicAdd(rt_memory_stats[tw + 1u], tile_rays.y);
+    if (tile_rays.z != 0u) atomicAdd(rt_memory_stats[tw + 2u], tile_rays.z);
+    if (tile_rays.w != 0u) atomicAdd(rt_memory_stats[tw + 3u], tile_rays.w);
+    const uvec4 split = uvec4(tile_split + 0.5);
+    if (split.x != 0u) atomicAdd(rt_memory_stats[tw + 4u], split.x);
+    if (split.y != 0u) atomicAdd(rt_memory_stats[tw + 5u], split.y);
+    if (split.z != 0u) atomicAdd(rt_memory_stats[tw + 6u], split.z);
+    if (split.w != 0u) atomicAdd(rt_memory_stats[tw + 7u], split.w);
+    const uvec4 more = uvec4(tile_more + 0.5);
+    if (more.x != 0u) atomicAdd(rt_memory_stats[tw + 8u], more.x);
+    if (more.y != 0u) atomicAdd(rt_memory_stats[tw + 9u], more.y);
+    if (more.z != 0u) atomicAdd(rt_memory_stats[tw + 10u], more.z);
+    if (more.w != 0u) atomicAdd(rt_memory_stats[tw + 11u], more.w);
+    if (tile_movers.x != 0u) atomicAdd(rt_memory_stats[tw + 12u], tile_movers.x);
+    if (tile_movers.y != 0u) atomicAdd(rt_memory_stats[tw + 13u], tile_movers.y);
+    if (tile_movers.z != 0u) atomicAdd(rt_memory_stats[tw + 14u], tile_movers.z);
+    const uint pyramid_word = uint(clamp(pyramid_max * 4096.0, 0.0, 4.0e9));
+    if (pyramid_word != 0u) atomicMax(rt_memory_stats[base + kRtFramePyramidWord], pyramid_word);
+  }
+}
+#endif  // RT_NO_MAIN

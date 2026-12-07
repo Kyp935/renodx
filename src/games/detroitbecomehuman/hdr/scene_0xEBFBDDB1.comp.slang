@@ -3,6 +3,15 @@
 #include "../shared.h"
 #include "hdr_intermediate.hlsli"
 #include "../debug/render_debug_common.slang"
+#include "dgi_looks.h"
+
+// Film grain scale from the add-on: bits 4..11 of the runtime flags, 0 = unset (game's grain),
+// otherwise percent + 1.
+float DetroitGrainScale()
+{
+    uint code = (CUSTOM_RUNTIME_FLAGS >> 4u) & 0xFFu;
+    return code == 0u ? 1.0 : float(code - 1u) * 0.01;
+}
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 struct sCB
@@ -265,10 +274,24 @@ vec3 SanitizePsychoVDisplay(vec3 color, float psychov_peak)
     return display;
 }
 
+// SDR support (Dec 5 2026; author: "what if i want SDR users to be able to use those effects?"). The game uses this
+// same composite in SDR; the tone mapper, the colour sliders and the DGI looks used to run only with HDR output. In SDR
+// they now run too, tone-mapped to SDR white (peak = game white, the usual RenoDX SDR rule) and written to the same
+// gamma-2.2 image the game shows, without the Game Brightness scale (SDR white is the screen's white). With every
+// setting at its default (Vanilla tone mapper, sliders neutral, looks off) SDR stays the game's own picture.
+renodx::draw::Config DgiToneMapConfig()
+{
+    renodx::draw::Config config = renodx::draw::BuildConfig();
+    if (!CUSTOM_HDR_ACTIVE)
+    {
+        config.peak_white_nits = config.diffuse_white_nits;
+    }
+    return config;
+}
+
 void main()
 {
-    if (CUSTOM_HDR_ACTIVE
-        && (CUSTOM_PSYCHOV17_ACTIVE
+    if ((CUSTOM_PSYCHOV17_ACTIVE
             || CUSTOM_PSYCHOV22_ACTIVE
             || CUSTOM_PSYCHOV24_ACTIVE))
     {
@@ -361,7 +384,7 @@ void main()
             }
             else
             {
-                _2632 = max(_2630 + ((vec3(_541.g_cbComposite._vfGrainIntensity.w) * vec3((2.0 * textureLod(Noise, _1240.xy + _1240.zw, 0.0).x) - 1.0, (2.0 * textureLod(Noise, _1252.xy + _1252.zw, 0.0).x) - 1.0, (2.0 * textureLod(Noise, _1264.xy + _1264.zw, 0.0).x) - 1.0)) * (_2630 * (_541.g_cbComposite._vfGrainIntensity.xyz + _541.g_cbComposite._vfGrainBlack.xyz))), vec3(0.0));
+                _2632 = max(_2630 + ((vec3(_541.g_cbComposite._vfGrainIntensity.w * DetroitGrainScale()) * vec3((2.0 * textureLod(Noise, _1240.xy + _1240.zw, 0.0).x) - 1.0, (2.0 * textureLod(Noise, _1252.xy + _1252.zw, 0.0).x) - 1.0, (2.0 * textureLod(Noise, _1264.xy + _1264.zw, 0.0).x) - 1.0)) * (_2630 * (_541.g_cbComposite._vfGrainIntensity.xyz + _541.g_cbComposite._vfGrainBlack.xyz))), vec3(0.0));
             }
             _2631 = _2632;
         }
@@ -491,9 +514,10 @@ void main()
         {
             _2647 = _1389;
         }
+        // (Dec 5 2026: the scene looks count too; with the Vanilla tone mapper and neutral sliders they never ran.)
         const bool renodx_custom_active =
-            CUSTOM_HDR_ACTIVE &&
-            (RENODX_TONE_MAP_TYPE != 0.0 ||
+            (DgiSceneLooksActive() ||
+            RENODX_TONE_MAP_TYPE != 0.0 ||
             RENODX_COLOR_GRADE_STRENGTH != 1.0 ||
             RENODX_TONE_MAP_EXPOSURE != 1.0 ||
             RENODX_TONE_MAP_HIGHLIGHTS != 1.0 ||
@@ -503,21 +527,43 @@ void main()
             RENODX_TONE_MAP_HIGHLIGHT_SATURATION != 1.0 ||
             RENODX_TONE_MAP_BLOWOUT != 0.0 ||
             RENODX_TONE_MAP_FLARE != 0.0);
-        if (renodx_custom_active && _541.g_cbComposite._viMireSrgb.x == 0)
+        // SDR with the Vanilla tone mapper (Dec 5 2026; author: "even changing one percent changes the image
+        // drastically"): Vanilla rebuilds the game's grade without its SDR roll-off, for an HDR screen to show the
+        // highlights; on an SDR screen they clip, so any slider jumped the picture. Here the sliders and the scene
+        // looks work on the game's own SDR picture instead (linear, from its gamma-2.2 image), so 1 % is 1 %. The
+        // other tone mappers keep the path below, tone-mapped to SDR white (DgiToneMapConfig).
+        const bool dgi_sdr_vanilla = !CUSTOM_HDR_ACTIVE && shader_injection.tone_map_type == 0.0;
+        if (renodx_custom_active && dgi_sdr_vanilla && _541.g_cbComposite._viMireSrgb.x == 0)
+        {
+            vec3 dgi_linear = renodx::color::correct::GammaSafe(max(_2647, vec3(0.0)), false, 2.2);
+            dgi_linear = DgiApplySceneLooks(dgi_linear);
+            dgi_linear = renodx::color::grade::UserColorGrading(
+                dgi_linear,
+                RENODX_TONE_MAP_EXPOSURE,
+                RENODX_TONE_MAP_HIGHLIGHTS,
+                RENODX_TONE_MAP_SHADOWS,
+                RENODX_TONE_MAP_CONTRAST,
+                RENODX_TONE_MAP_SATURATION,
+                0.0,
+                0.0,
+                dgi_linear);
+            _2647 = renodx::color::correct::GammaSafe(max(dgi_linear, vec3(0.0)), true, 2.2);
+        }
+        else if (renodx_custom_active && _541.g_cbComposite._viMireSrgb.x == 0)
         {
             const vec3 renodx_untonemapped = max(_2631, vec3(0.0));
             const vec3 renodx_vanilla_graded_linear = _2647;
             // PsychoV owns the display transform, but must preserve the same
             // scene-grade upgrade that ToneMapPass applies for the other modes.
-            const vec3 renodx_psychov_input = max(
+            // DGI looks (dgi_looks.h): after the game's grade, before the tone mapper.
+            const vec3 renodx_psychov_input = DgiApplySceneLooks(max(
                 renodx::draw::ComputeUntonemappedGraded(
                     renodx_untonemapped,
                     renodx_vanilla_graded_linear),
-                vec3(0.0));
-            const float renodx_psychov_peak = max(
-                RENODX_PEAK_WHITE_NITS
-                    / max(RENODX_DIFFUSE_WHITE_NITS, 1.0),
-                1.0);
+                vec3(0.0)));
+            const float renodx_psychov_peak = CUSTOM_HDR_ACTIVE
+                ? max(RENODX_PEAK_WHITE_NITS / max(RENODX_DIFFUSE_WHITE_NITS, 1.0), 1.0)
+                : 1.0;  // SDR: tone-map to the screen's white
             // Match CP2077's authored BT.2020 hull whenever Detroit can carry
             // it end to end. Render Debug deliberately falls back to BT.709 so
             // its native BT.709 overlays never mix bases with a wide carrier.
@@ -654,11 +700,22 @@ void main()
                         true,
                         2.2);
             }
+            else if (DgiSceneLooksActive())
+            {
+                // The same as the call below (grade upgrade, then the tone mapper), with the
+                // DGI looks in between.
+                renodx_tonemapped = renodx::draw::ToneMapPass(
+                    DgiApplySceneLooks(renodx::draw::ComputeUntonemappedGraded(
+                        renodx_untonemapped,
+                        renodx_vanilla_graded_linear)),
+                    DgiToneMapConfig());
+            }
             else
             {
                 renodx_tonemapped = renodx::draw::ToneMapPass(
                     renodx_untonemapped,
-                    renodx_vanilla_graded_linear);
+                    renodx_vanilla_graded_linear,
+                    DgiToneMapConfig());
             }
             // ToneMapPass and PsychoV share Detroit's sRGB/gamma-2.2
             // intermediate contract. Move to display light with the exact
@@ -666,8 +723,9 @@ void main()
             // OETF's 300-nit anchor, then return to the intermediate. A plain
             // pow(2.2) pair is not equivalent around the sRGB toe and otherwise
             // overshoots the configured peak before the final safety limiter.
-            const float renodx_game_scale =
-                max(RENODX_DIFFUSE_WHITE_NITS, 0.0) / 300.0;
+            const float renodx_game_scale = CUSTOM_HDR_ACTIVE
+                ? max(RENODX_DIFFUSE_WHITE_NITS, 0.0) / 300.0
+                : 1.0;  // SDR: white is the screen's white
             const vec3 renodx_display_light =
                 renodx::color::correct::GammaSafe(
                     max(renodx_tonemapped, vec3(0.0)),

@@ -3665,8 +3665,8 @@ namespace DbhLauncher
             surfaceRow.Controls.Add(cmbSurface);
 
             Block secNew = AddBlock("What's new", "", false);
-            secNew.FixedHeight = S(570);
-            Label whatsNew = AddLabelTo(secNew.Card, "", "dim", 18, 48, 660, 510);
+            secNew.FixedHeight = S(460);
+            Label whatsNew = AddLabelTo(secNew.Card, "", "dim", 18, 48, 660, 400);
             whatsNew.TextAlign = ContentAlignment.TopLeft;
             whatsNew.Text =
                 "Version 1.0.2 - launcher and Steam\r\n" +

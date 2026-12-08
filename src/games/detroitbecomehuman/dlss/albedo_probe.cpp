@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "../../../utils/hash.hpp"
 #include "albedo_spirv.hpp"
 // Shadows Before Glass (Dec 3 2026): shares these hooks (render passes, framebuffers, begins), plus image views and
 // framebuffer destroys of its own; nothing of it runs unless ContactShadowsBeforeGlass=1 at start.
@@ -60,20 +61,9 @@ template <typename T>
   return reinterpret_cast<std::uint64_t>(handle);
 }
 
+// Dec 7 2026 (precompile work): RenoDX's CRC-32 (same values), now eight bytes at a time (fsr-patch/src/utils/hash.hpp).
 [[nodiscard]] std::uint32_t Crc32(const void* data, std::size_t size) {
-  static const auto table = [] {
-    std::array<std::uint32_t, 256> t = {};
-    for (std::uint32_t i = 0u; i < 256u; ++i) {
-      std::uint32_t c = i;
-      for (int k = 0; k < 8; ++k) c = (c & 1u) != 0u ? 0xEDB88320u ^ (c >> 1u) : c >> 1u;
-      t[i] = c;
-    }
-    return t;
-  }();
-  std::uint32_t c = 0xFFFFFFFFu;
-  const auto* p = static_cast<const std::uint8_t*>(data);
-  for (std::size_t i = 0u; i < size; ++i) c = table[(c ^ p[i]) & 0xFFu] ^ (c >> 8u);
-  return ~c;
+  return renodx::utils::hash::ComputeCRC32(static_cast<const std::uint8_t*>(data), size);
 }
 
 [[nodiscard]] std::string FormatText(VkFormat format) {
@@ -1412,6 +1402,11 @@ void Summary() {
                   kind_count(g_module_kinds, spv::Kind::kFoundVector), kind_count(g_module_kinds, spv::Kind::kFoundPlain),
                   kind_count(g_module_kinds, spv::Kind::kNoGi), kind_count(g_module_kinds, spv::Kind::kNoChain),
                   kind_count(g_module_kinds, spv::Kind::kBadType)));
+  // Dec 7 2026 (review leftover "pipeline list never shrinks"): sizes of the lists, to see whether they level off.
+  Log(std::format("tracked lists: pipelines {}, framebuffers {}, command buffers in a pass {}, extended passes {}, "
+                  "patched modules {}, framebuffer images {}",
+                  g_pipes.size(), g_framebuffers.size(), g_cbs.size(), g_extended.size(), g_patched_modules.size(),
+                  g_framebuffer_images.size()));
   for (auto& [key, st] : g_subpasses) {
     if (st.pipelines == 0u && st.begins == 0u) continue;
     std::string blend_text;
@@ -1492,7 +1487,7 @@ bool Enabled() {
 }
 
 bool OutputEnabled() {
-  // Material Colors. Since the Dec 5 2026 menu cleanup it has no switch (author: part of the intended look): it is on
+  // Material Colors. Since the Dec 5 2026 menu cleanup it has no switch (the author: part of the intended look): it is on
   // whenever a feature that uses it is on at start (Global Illumination, Contact Shadows, Coloured Bounce; in RT
   // builds also ray tracing with RT GI). SSGIGameAlbedo and RtPocAlbedo are no longer read. Read once: the hooks are
   // chosen when the device is made (restart to apply; the menu says so).

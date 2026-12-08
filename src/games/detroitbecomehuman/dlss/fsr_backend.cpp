@@ -101,7 +101,7 @@ struct Feature final {
 std::atomic<int> g_jitter_mode{3};
 std::atomic<bool> g_jitter_cancellation{true};
 std::atomic<std::uint32_t> g_tuning_generation{0u};
-// FSR stability tuning (Dec 3 2026; author: "do all" for the FSR Ultra Performance shimmer list). AMD's own
+// FSR stability tuning (Dec 3 2026; the author: "do all" for the FSR Ultra Performance shimmer list). AMD's own
 // key-value overrides of FSR 3.1's constants (ffx_upscale.h FfxApiConfigureUpscaleKey; the SDK 2.4 FSR sample sets
 // them with ffxConfigure + ConfigureDescUpscaleKeyValue, value passed by pointer). Defaults = AMD's defaults (no
 // change). fVelocityFactor: "Value of 0.0f can improve temporal stability of bright pixels" (default 1.0).
@@ -891,7 +891,7 @@ NVSDK_NGX_Result CreateFeature(
   feature->config = *config;
   feature->ffx_flags = ToFfxCreateFlags(config->create_flags);
   {
-    // On by default since Dec 3 2026 12:40 (author: "we are working on the release build as well so all changes can
+    // On by default since Dec 3 2026 12:40 (the author: "we are working on the release build as well so all changes can
     // be added to it"); FSRGameCamera=0 gives the old fixed camera.
     float game_camera = 1.f;
     (void)reshade::get_config_value(nullptr, "renodx-preset1", "FSRGameCamera", game_camera);

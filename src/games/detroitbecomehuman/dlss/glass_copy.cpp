@@ -458,7 +458,7 @@ void NotePass(VkRenderPass pass, const CreateInfo& info) {
 }
 
 bool Wanted() {
-  // The glass layer copy (Dec 5 2026, author: "RT GI is rendering through glass") serves GI and the contact pass, so the
+  // The glass layer copy (Dec 5 2026, the author: "RT GI is rendering through glass") serves GI and the contact pass, so the
   // hooks are set up when any of them was on at start (all Off by default).
   static const bool on = []() {
     bool any = LitWanted() || ReadPreset("ContactShadows", 0.f) >= 0.5f || ReadPreset("SSGIEnabled", 0.f) >= 0.5f

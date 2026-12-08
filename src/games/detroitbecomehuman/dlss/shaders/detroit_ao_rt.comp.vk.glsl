@@ -352,7 +352,10 @@ void main() {
 
   float radius = max(pc.gtao.x, 0.05);
   float near_t = clamp(pc.quality.y, 0.0, radius * 0.5);
-  float moving_near_t = clamp(pc.split.z, near_t, radius * 0.9);
+  // Dec 7 2026 (mark 15, Markus lying in the snow showed no contact AO): with back faces culled (options.x = 1) a
+  // frame-old copy of the start surface faces away from the ray and is skipped in hardware, so moving objects need
+  // only a small gap (at most 3 cm); the 10 cm default hid the band where a body meets the ground.
+  float moving_near_t = clamp(rtao.options.x == 1u ? min(pc.split.z, 0.03) : pc.split.z, near_t, radius * 0.9);
   int rays = clamp(int(pc.quality.x + 0.5), 1, 16);
   uint test_mask = uint(pc.split.w + 0.5);
   // 3 (Dec 5 2026, test word "aomask=3"; the author's bedroom outlines): only objects that are not alpha-tested (instance mask
@@ -363,7 +366,8 @@ void main() {
   // options.y = 1 (Dec 5 2026, the default; xegtao_state.hpp g_rtao_ghosts): leave out remembered objects. Static
   // objects placed this frame carry 0x40 as well; remembered ones only 0x01.
   if (rtao.options.y == 1u) {
-    ray_mask = (ray_mask & ~0x01u) | ((ray_mask & 0x01u) != 0u ? 0x40u : 0u);
+    // (0x80 too since Dec 7 2026: remembered solid copies, for the RT sun shadows.)
+    ray_mask = (ray_mask & ~0x81u) | ((ray_mask & 0x01u) != 0u ? 0x40u : 0u);
     if (static_mask == 0x01u) static_mask = 0x40u;
   }
   vec3 t;
@@ -384,6 +388,11 @@ void main() {
     // a few cm in front of the visible wall). The ray goes on past it, up to two times.
     float hit_t = radius;
     float start_t = near_t;
+    // Dec 7 2026 late (the author's shots 23:38: thin dark lines along the ground's triangle edges, inside shadows too): the
+    // RT ground's facets can stand a little off the drawn, smooth-shaded ground (another level of detail), so a ray
+    // leaving at a grazing angle met the next facet's front face right away. A static hit closer than that gap /
+    // sin(angle) (at most 10 cm) is passed through, as a hidden hit is below.
+    const float facet_near = min((0.005 + 0.002 * distance_to_camera) / max(dot(direction, n), 0.1), 0.1);
     for (int pass = 0; pass < 3; ++pass) {
       rayQueryEXT query;
       rayQueryInitializeEXT(query, RtScene, AoRayFlags(), ray_mask, origin, start_t, direction, radius);
@@ -400,6 +409,10 @@ void main() {
         if (rayQueryGetIntersectionTypeEXT(static_query, true) != gl_RayQueryCommittedIntersectionTriangleEXT) break;
         t_hit = rayQueryGetIntersectionTEXT(static_query, true);
         moving = false;
+      }
+      if (!moving && t_hit < facet_near && start_t < facet_near) {
+        start_t = facet_near;
+        continue;
       }
       if (!moving && rtao.options.z == 1u && HiddenHit(origin + direction * t_hit, base_mip)) {
         start_t = t_hit + 0.01;

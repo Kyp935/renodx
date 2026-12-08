@@ -79,6 +79,7 @@
 #include "./dlss/frame_capture.hpp"  // Frame Capture test tool (Dec 3 2026)
 #ifdef DETROIT_TEST_TOOLS
 #include "./dlss/cut_pictures.hpp"  // Cut Pictures test tool (Dec 4 2026 night)
+#include "./dlss/bug_watch.hpp"  // Caps Lock bug marker, hitches, crash trace (Dec 7 2026)
 #endif
 #include "./dlss/test_tools.hpp"  // kTestLogs: test-build-only log lines (Dec 3 2026)
 #endif
@@ -88,6 +89,7 @@
 #ifdef DETROIT_EFFECTS_ADDON
 #include "./dlss/albedo_probe.hpp"  // Material Colors (all builds since the Dec 2 2026 merge)
 #include "./dlss/defrag_alias_fix.hpp"  // Ultrawide menu crash fix (Dec 3 2026, all builds)
+#include "./dlss/pipeline_disk_cache.hpp"  // saved cache for our own pipelines (Dec 7 2026, all builds)
 #endif
 #include "./ultrawide.hpp"
 #include "./frame_limiter.hpp"
@@ -236,7 +238,7 @@ bool mod_key_vanilla = false;
 // and the upscaler, so reflections, AO, contact shadows, GI, cubemap occlusion and skin kept
 // running with their switches greyed out). SyncModEffects runs at every preset change.
 #ifndef DETROIT_EFFECTS_ADDON
-// The core add-on follows the effects add-on's Mod / Vanilla switch and key (Dec 3 2026, author: "make sure that the
+// The core add-on follows the effects add-on's Mod / Vanilla switch and key (Dec 3 2026, the author: "make sure that the
 // vanilla switch actually turns off all DGI effects"): Vanilla also turns off the looks and the bloom and film grain
 // changes. The effects add-on exports DgiModEffectsOn(); looked up every 2 s until found. True without that add-on.
 [[nodiscard]] bool EffectsAddonModOn() {
@@ -529,12 +531,12 @@ float contact_length = 1.f;      // 0 Short, 1 Medium, 2 Long
 float contact_debug_view = 0.f;
 // Flicker Filter (Dec 2 2026 merge, from the RT build): Off by default (a new feature).
 float contact_filter = 1.f;
-// Dec 3 2026 (author: "1 2 and 3"), both Off by default and both need Material Colors; they run in the contact pass
+// Dec 3 2026 (the author: "1 2 and 3"), both Off by default and both need Material Colors; they run in the contact pass
 // (contact_state.hpp): Lamp Shadows (Contact Shadows menu) and Coloured Bounce (Ambient Occlusion menu). (Micro-Shadows
 // was the third; removed after its test, see the Ambient Occlusion menu.)
 float contact_lamps = 0.f;
 float ao_color_bounce = 0.f;
-// Shadows Before Glass (Dec 3 2026, author: "Shadows before glass"; glass_copy.hpp): Off by default. Its hooks are chosen
+// Shadows Before Glass (Dec 3 2026, the author: "Shadows before glass"; glass_copy.hpp): Off by default. Its hooks are chosen
 // at start (glass_copy reads ContactShadowsBeforeGlass then); this live value only stops the copy and its use.
 float contact_before_glass = 1.f;
 void SyncContactShadowSettings() {
@@ -613,7 +615,7 @@ float rt_ghosts = 1.f;       // RtPocGhosts
 float rt_aim = 0.f;          // RtPocAim (read at startup)
 float rt_unflagged = 1.f;    // RtPocUnflagged
 float rt_label = 0.f;        // RtPocLabel: the test label AND the test keys (F2-F8, F10); Hidden by default (Dec 3)
-// The RT settings window (Dec 2 pm; author: "all RT options to have their own settings window, and for all of them to
+// The RT settings window (Dec 2 pm; the author: "all RT options to have their own settings window, and for all of them to
 // be independent of other DGI features, so that they can be enabled by themselves"). Each RT effect has its own switch
 // and values here; none reads a non-RT menu value. Same ini keys as before where they existed.
 float rt_spec_occ = 1.f;            // RtPocSpecOcc
@@ -640,7 +642,7 @@ float rt_gi_view = 0.f;             // RtPocGiView: 0 off, 1 bounce light only, 
 float rt_game_normals = 1.f;        // RtPocGameNormals
 float rt_albedo = 0.f;              // RtPocAlbedo: material albedo capture (read at startup)
 float rt_albedo_use = 1.f;          // RtPocAlbedoUse
-// Hotkeys (Dec 2 pm, author: "a hot key toggle that returns everything to vanilla/mod and one that toggles rt
+// Hotkeys (Dec 2 pm, the author: "a hot key toggle that returns everything to vanilla/mod and one that toggles rt
 // effects"). Key choices: 0 Off, 1 F9, 2 F11, 3 F12, 4 End, 5 Delete, 6 Insert.
 float rt_toggle_key = 3.f;          // RtToggleKey (default F12): every RT effect paused / back, settings untouched
 bool rt_suspended = false;          // the RT key's state this session (not saved)
@@ -675,7 +677,7 @@ void SyncRtSettings() {
 bool RtOptionsVisible() {
   return rt_enabled >= 0.5f || renodx::games::detroitbecomehuman::dlss::rt_poc::ReflectionsWanted();
 }
-// What ray tracing replaces while it runs (Dec 3 2026, author: "effects that are overwritten ... should be greyed
+// What ray tracing replaces while it runs (Dec 3 2026, the author: "effects that are overwritten ... should be greyed
 // out"; the launcher's pages do the same). Ray-traced reflections shown in full replace the SSR trace and use none of
 // SSSR's settings (Split keeps SSSR on the left half). RT GI takes SSGI's place in the GI composite whatever
 // Reflections Shown says (adapter_runtime.cpp; Game's Own runs the RT pass as the support pass). RTAO takes the AO slot whatever AOSource says (SyncXegtaoSettings).
@@ -689,7 +691,7 @@ bool RtOptionsVisible() {
 }
 [[nodiscard]] bool RtReplacesSsgi() {
   namespace rt = renodx::games::detroitbecomehuman::dlss::rt_poc;
-  // Any Reflections Shown choice (Dec 4 2026, author: "all features need to run independent of each other"): with
+  // Any Reflections Shown choice (Dec 4 2026, the author: "all features need to run independent of each other"): with
   // Game's Own the RT pass runs as the support pass (rt_poc RtSupportPassWanted) and RT GI still replaces SSGI.
   return RtRunning() && rt::GiEnabled();
 }
@@ -933,7 +935,7 @@ float experimental_motion_blur = 0.f;
 // that stretch back out in the three motion-blur passes (effects/motion_blur_even.h). 1 = On (a correction).
 float even_motion_blur = 1.f;
 #ifdef DETROIT_EFFECTS_ADDON
-// Motion Blur section (Dec 3 2026, author: "better motion blur"). Both 0 = the game's blur, bit for bit
+// Motion Blur section (Dec 3 2026, the author: "better motion blur"). Both 0 = the game's blur, bit for bit
 // (effects/motion_blur_shutter.h; UpdateMotionBlurCode() below).
 float motion_blur_shutter = 0.f;  // 0 Game, 1 Camera (180-degree shutter), 2 Film 24 fps (1/48 s)
 float motion_blur_quality = 0.f;  // 0 Game, 1 Improved (reconstruction filter in the final pass)
@@ -944,7 +946,7 @@ float bloom_strength = 100.f;   // percent of the game's bloom added to the scen
 float bloom_threshold = 100.f;  // percent of the game's bright-pass threshold
 float bloom_size = 100.f;       // percent of the game's bloom blur radius
 float bloom_debug_view = 0.f;   // 0 Off, 1 Bloom only (x8)
-// Colour looks (Dec 3 2026, author: "All four"): strengths in percent, 0 = off (the game's look). Shaders:
+// Colour looks (Dec 3 2026, the author: "All four"): strengths in percent, 0 = off (the game's look). Shaders:
 // hdr/dgi_looks.h (Film Print, Natural in the scene pass) and hdr/bloom_composite (Night Vision, Halation).
 float look_film_print = 0.f;
 float look_natural = 0.f;
@@ -2189,7 +2191,7 @@ void RestoreHudLayoutHook() {
 }
 
 #ifdef DETROIT_EFFECTS_ADDON
-// ---- Ultrawide reticle fix (Dec 6 2026; Benik3's report, author: "hud is still offset when aiming") ----
+// ---- Ultrawide reticle fix (Dec 6 2026; Benik3's report, the author: "hud is still offset when aiming") ----
 // The clue scan's amber reticle and the lock frames on the clues are drawn by the HUD's Flash movie. The function
 // found below (RVA 0xB4CC00 in the Epic build) hands the movie's ActionScript "QDF_update" the lock zone's centre
 // (+0x84 / +0x88) and up to 16 clue points (entry +0x8 / +0xC), all in NDC (x right, y up, -1..1). The movie turns
@@ -2431,7 +2433,7 @@ void Install() {
 #endif
 
 #if defined(DETROIT_EFFECTS_ADDON) && defined(DETROIT_TEST_TOOLS)
-// ---- Aim test 3 (Dec 6 2026; TEST BUILD ONLY since 1.0.1; author: "the lower the resolution scale, the less the
+// ---- Aim test 3 (Dec 6 2026; TEST BUILD ONLY since 1.0.1; the author: "the lower the resolution scale, the less the
 // HUD matches where you need to aim") ----
 // Test 2 showed the aim is always the plain screen centre, and that the lock frame and clue markers are not HUD layout
 // pieces. The game places them from "Get screen position" (script command VceGetScreenPosition, and HUD code): the
@@ -2569,7 +2571,7 @@ void Note(std::uintptr_t return_address, const float* world, const float* out, c
           .c_str());
 }
 
-// ---- Aim test 4 (Dec 6 2026; TEST ONLY, remove before release; author: "add the test 4 build for the hud") ----
+// ---- Aim test 4 (Dec 6 2026; TEST ONLY, remove before release; the author: "add the test 4 build for the hud") ----
 // Test 3 showed the game's NDC is right and the offset comes from how the HUD maps NDC onto our widened stage. Every
 // successful call is kept in a ring (caller, world point, NDC, on-screen flag, time). When ReShade saves a screenshot
 // (Print Screen), the points of the last kShotWindowMs are logged once per caller and world point, with the pixel
@@ -3249,7 +3251,7 @@ void PollMotionBlurTestFile() {
           .c_str());
 }
 #ifdef DETROIT_RT_POC
-// Performance sweep (test build, Dec 5 2026; author: "I want to optimize as much as possible while also leaving higher
+// Performance sweep (test build, Dec 5 2026; the author: "I want to optimize as much as possible while also leaving higher
 // quality options available"). Whenever the game folder's dgi-perf-test.txt changes, the camera is frozen (when Camera
 // Freeze is installed) and the features are switched off one at a time, 8 s each (2 s to settle, 6 s measured): as
 // set, no RT GI, no RTAO, no RT reflections (Game's Own; the RT pass still runs for GI / AO), RT reflections only, RT
@@ -3592,7 +3594,7 @@ void PollGiTestFile() {
           .c_str());
 }
 
-// Test hook for RT reflections (Dec 4 2026, author: floor reflections "moving even while still, it kinda looks like
+// Test hook for RT reflections (Dec 4 2026, the author: floor reflections "moving even while still, it kinda looks like
 // smoke"; as dgi-gi-test.txt): whenever the game folder's dgi-refl-test.txt changes, its words "denoise=0|1 memory=0|1
 // ghosts=0|1 rays=2-16" set those RT reflection settings for this session only (a word left out keeps its value; the
 // ReShade.ini is restored after tests). Checked twice a second.
@@ -3795,7 +3797,7 @@ void PollReflTestFile() {
     xegtao::g_rtao_probe_x.store(on ? x : -1.f, std::memory_order_relaxed);
     xegtao::g_rtao_probe_y.store(on ? y : -1.f, std::memory_order_relaxed);
   }
-  // "cutpics=0|1" (Dec 4 2026 night; author: "false camera cuts while just walking"): the cut pictures tool
+  // "cutpics=0|1" (Dec 4 2026 night; the author: "false camera cuts while just walking"): the cut pictures tool
   // (dlss/cut_pictures.hpp: at each cut the game or the camera check sees, 5 frames around it side by side).
   namespace cut_pictures = renodx::games::detroitbecomehuman::dlss::cut_pictures;
   float cut_pics = cut_pictures::g_enabled.load(std::memory_order_relaxed) ? 1.f : 0.f;
@@ -4526,6 +4528,14 @@ void SyncEffectsForHdr(
   // encodes the screen image with (see dlss/fg_swapchain.cpp, "HUD-less copy").
   namespace fg_swapchain = renodx::games::detroitbecomehuman::dlss::fg_swapchain;
   if (fg_swapchain::FrameGenerationReady()) {
+    // Film grain while frames are generated (Dec 7 2026, mark 12, the author: "film grain seems to be smoothed by frame
+    // gen"): the grain is drawn into the scene before generation, so every generated frame blends two grain patterns.
+    // NVIDIA's guide wants the HUD-less image to carry the same post effects as the back buffer, so the grain cannot
+    // be left out of it alone; until grain is added after generation, the scene draws none while generating.
+    if (scene_composite && fg_swapchain::GeneratingNow()) {
+      const std::uint32_t raw = GetRuntimeRaw(*destination) & ~RUNTIME_GRAIN_FIELD_MASK;
+      destination->runtime_flags = static_cast<float>(raw | (1u << RUNTIME_GRAIN_SHIFT));
+    }
     const fg_swapchain::HudLessEncoding encoding = {
         .limiter = destination->output_is_hdr >= 0.5f
                    && destination->output_mode != 1.f
@@ -4986,7 +4996,7 @@ void MigrateToneMapTypeSettings() {
   }
 }
 
-// Menu cleanup (Dec 5 2026, author: show players only what they would want to change). Fixed defaults keep their ini
+// Menu cleanup (Dec 5 2026, the author: show players only what they would want to change). Fixed defaults keep their ini
 // key and value but are hidden; the test build shows them again with "Show Tuning Settings" (Test Build section).
 float tuning_shown = 0.f;  // ShowTuning (test build only)
 [[nodiscard]] bool TuningShown() {
@@ -5180,7 +5190,7 @@ renodx::utils::settings::Settings settings =
                 .can_reset = true,
                 .label = "Film Grain",
                 .section = "Color Grading",
-                .tooltip = "Strength of the game's film grain in the main scene composite. 100% is the game's own look, 0% removes the grain, 200% doubles it.",
+                .tooltip = "Strength of the game's film grain in the main scene composite. 100% is the game's own look, 0% removes the grain, 200% doubles it. Off while frame generation runs: generated frames would blur it.",
                 .min = 0.f,
                 .max = 200.f,
                 .format = "%.0f%%",
@@ -5223,7 +5233,7 @@ renodx::utils::settings::Settings settings =
                 .format = "%.0f%%",
                 .is_enabled = []() { return bloom_strength > 0.f; },
             }},
-#ifdef DETROIT_TEST_TOOLS  // test build only (Dec 3 2026, author: testing tools out of the release)
+#ifdef DETROIT_TEST_TOOLS  // test build only (Dec 3 2026, the author: testing tools out of the release)
             {{
                 .key = "BloomDebugView",
                 .binding = &bloom_debug_view,
@@ -5284,7 +5294,7 @@ renodx::utils::settings::Settings settings =
                 .max = 100.f,
                 .format = "%.0f%%",
             }},
-#ifdef DETROIT_TEST_TOOLS  // test build only (Dec 3 2026, author: testing tools out of the release)
+#ifdef DETROIT_TEST_TOOLS  // test build only (Dec 3 2026, the author: testing tools out of the release)
             {{
                 .key = "LookLightLevelView",
                 .binding = &look_night_view,
@@ -5525,7 +5535,7 @@ renodx::utils::settings::Settings settings =
                 .tooltip = "The tiny camera shifts DLSS and FSR use to rebuild detail. The game uses only 8 positions; AMD and NVIDIA ask for 8 x (screen / render)^2 (72 at Ultra Performance, 32 at Performance), in a Halton pattern. With too few, edges and fine detail shimmer at low Resolution Scale. Only with DLSS or FSR as Temporal Anti-Aliasing. Takes effect the next time the game starts, and so does a Resolution Scale change in the game's menu (read once at start).",
                 .labels = {"Game (8 positions)", "AMD / NVIDIA (Halton)"},
             }},
-#ifdef DETROIT_TEST_TOOLS  // test build only (Dec 3 2026, author: testing tools out of the release)
+#ifdef DETROIT_TEST_TOOLS  // test build only (Dec 3 2026, the author: testing tools out of the release)
             {{
                 .key = "FrameCaptureKey",
                 .binding = &frame_capture_key,
@@ -5624,7 +5634,7 @@ renodx::utils::settings::Settings settings =
                 .is_visible = []() { return !renodx::games::detroitbecomehuman::dlss::fsr::IsActive(); },
             }},
             {{
-                // Dec 2 2026 evening (item 5; author: "Both"): ssgi::g_wet_mask, written by the GI composite.
+                // Dec 2 2026 evening (item 5; the author: "Both"): ssgi::g_wet_mask, written by the GI composite.
                 .key = "WetSurfaceMask",
                 .binding = &wet_surface_mask,
                 .value_type = renodx::utils::settings::SettingValueType::INTEGER,
@@ -5945,7 +5955,7 @@ renodx::utils::settings::Settings settings =
                 .on_change_value = [](float, float) { SyncSsgiSettings(); },
                 .is_visible = []() { return TuningShown() && ([]() { return ssgi_enabled >= 0.5f; })(); },
             }},
-#ifdef DETROIT_TEST_TOOLS  // test build only (Dec 3 2026, author: testing tools out of the release)
+#ifdef DETROIT_TEST_TOOLS  // test build only (Dec 3 2026, the author: testing tools out of the release)
             {{
                 .key = "SSGIDebugView",
                 .binding = &ssgi_debug_view,
@@ -6022,7 +6032,7 @@ renodx::utils::settings::Settings settings =
                 .is_visible = []() { return TuningShown() && ([]() { return contact_shadows >= 0.5f; })(); },
             }},
             {{
-                // Dec 3 2026 (author: "1 2 and 3"): contact_state.hpp g_lamps; Off by default.
+                // Dec 3 2026 (the author: "1 2 and 3"): contact_state.hpp g_lamps; Off by default.
                 .key = "ContactShadowsLamps",
                 .binding = &contact_lamps,
                 .value_type = renodx::utils::settings::SettingValueType::INTEGER,
@@ -6036,7 +6046,7 @@ renodx::utils::settings::Settings settings =
                 .is_visible = []() { return contact_shadows >= 0.5f; },
             }},
             {{
-                // Dec 3 2026 (author: "Shadows before glass"): glass_copy.hpp; Off by default; turning it on needs a
+                // Dec 3 2026 (the author: "Shadows before glass"): glass_copy.hpp; Off by default; turning it on needs a
                 // restart (the copy's hooks are chosen at start).
                 .key = "ContactShadowsBeforeGlass",
                 .binding = &contact_before_glass,
@@ -6050,7 +6060,7 @@ renodx::utils::settings::Settings settings =
                 .on_change_value = [](float, float) { SyncContactShadowSettings(); },
                 .is_visible = []() { return TuningShown() && ([]() { return contact_shadows >= 0.5f; })(); },
             }},
-#ifdef DETROIT_TEST_TOOLS  // test build only (Dec 3 2026, author: testing tools out of the release)
+#ifdef DETROIT_TEST_TOOLS  // test build only (Dec 3 2026, the author: testing tools out of the release)
             {{
                 .key = "ContactShadowsDebugView",
                 .binding = &contact_debug_view,
@@ -6142,7 +6152,7 @@ renodx::utils::settings::Settings settings =
                 .is_visible = []() { return ao_source >= 0.5f; },
             }},
             {{
-                // Dec 2 2026 evening (author: item 4; all features use the game's own data): detroit_ao_history.
+                // Dec 2 2026 evening (the author: item 4; all features use the game's own data): detroit_ao_history.
                 .key = "AOTemporalFilter",
                 .binding = &ao_temporal_filter,
                 .value_type = renodx::utils::settings::SettingValueType::INTEGER,
@@ -6176,7 +6186,7 @@ renodx::utils::settings::Settings settings =
             }},
 #endif
             {{
-                // Dec 3 2026 (author: "Skip game's AO"; review Worth 17): xegtao_state.hpp g_skip_game_ao; Off by default;
+                // Dec 3 2026 (the author: "Skip game's AO"; review Worth 17): xegtao_state.hpp g_skip_game_ao; Off by default;
                 // turning it on needs a restart (its tile hook is chosen at start).
                 .key = "AOSkipGamePasses",
                 .binding = &ao_skip_game_passes,
@@ -6198,7 +6208,7 @@ renodx::utils::settings::Settings settings =
                 .section = "Shadows and AO",
                 .is_visible = []() { return (contact_shadows >= 0.5f || ao_color_bounce >= 0.5f) && !renodx::games::detroitbecomehuman::dlss::albedo_probe::OutputEnabled(); },
             }},
-#ifdef DETROIT_TEST_TOOLS  // test build only (Dec 3 2026, author: testing tools out of the release)
+#ifdef DETROIT_TEST_TOOLS  // test build only (Dec 3 2026, the author: testing tools out of the release)
             {{
                 .key = "AODebugView",
                 .binding = &ao_debug_view,
@@ -6382,7 +6392,7 @@ renodx::utils::settings::Settings settings =
                 .on_change_value = [](float, float) { SyncSssrSettings(); },
                 .is_visible = []() { return TuningShown() && ([]() { return sssr_enabled >= 0.5f && sssr_denoiser >= 0.5f; })(); },
             }},
-#ifdef DETROIT_TEST_TOOLS  // test build only (Dec 3 2026, author: testing tools out of the release)
+#ifdef DETROIT_TEST_TOOLS  // test build only (Dec 3 2026, the author: testing tools out of the release)
             {{
                 .key = "SSSRDenoiseDebug",
                 .binding = &sssr_denoise_debug,
@@ -6599,7 +6609,7 @@ renodx::utils::settings::Settings settings =
                 .format = "%.0f%%",
                 .is_visible = []() { return TuningShown() && ([]() { return cubemap_contact_hardening >= 0.5f; })(); },
             }},
-#ifdef DETROIT_TEST_TOOLS  // test build only (Dec 3 2026, author: testing tools out of the release)
+#ifdef DETROIT_TEST_TOOLS  // test build only (Dec 3 2026, the author: testing tools out of the release)
             {{
                 .key = "CubemapOcclusionDebugView",
                 .binding = &cubemap_occlusion_debug,
@@ -7076,7 +7086,7 @@ renodx::utils::settings::Settings settings =
                 .section = "Experimental",
                 .is_visible = []() { return false; },
             }},
-#ifdef DETROIT_TEST_TOOLS  // test build only (Dec 3 2026, author: testing tools out of the release)
+#ifdef DETROIT_TEST_TOOLS  // test build only (Dec 3 2026, the author: testing tools out of the release)
             {{
                 .key = "RenderDebugMode",
                 .binding = &render_debug_mode,
@@ -7333,7 +7343,7 @@ renodx::utils::settings::Settings settings =
     });
 
 #if defined(DETROIT_EFFECTS_ADDON) && defined(DETROIT_RT_POC)
-// The RT settings window ("DGI Ray Tracing", Dec 2 pm): every RT option, in a window of its own (author: "all RT
+// The RT settings window ("DGI Ray Tracing", Dec 2 pm): every RT option, in a window of its own (the author: "all RT
 // options to have their own settings window"). Drawn by DrawRtSettingsWindow with RenoDX's settings code; saved
 // to the same [renodx-preset1] keys.
 renodx::utils::settings::Settings rt_settings =
@@ -7359,7 +7369,7 @@ renodx::utils::settings::Settings rt_settings =
                 .section = "Ray Tracing",
                 .is_visible = []() { return UpdateRtStatusLabel(); },
             }},
-#ifdef DETROIT_TEST_TOOLS  // test build only (Dec 3 2026, author: testing tools out of the release)
+#ifdef DETROIT_TEST_TOOLS  // test build only (Dec 3 2026, the author: testing tools out of the release)
             {{
                 .key = "RtPocLabel",
                 .binding = &rt_label,
@@ -7563,7 +7573,7 @@ renodx::utils::settings::Settings rt_settings =
                 .on_change_value = [](float, float) { SyncRtSettings(); },
                 .is_visible = []() { return TuningShown() && ([]() { return RtOptionsVisible(); })(); },
             }},
-#ifdef DETROIT_TEST_TOOLS  // test build only (Dec 3 2026, author: testing tools out of the release)
+#ifdef DETROIT_TEST_TOOLS  // test build only (Dec 3 2026, the author: testing tools out of the release)
             {{
                 .key = "RtPocShadowView",
                 .binding = &rt_shadow_view,
@@ -7636,7 +7646,7 @@ renodx::utils::settings::Settings rt_settings =
                 .on_change_value = [](float, float) { SyncRtSettings(); },
                 .is_visible = []() { return TuningShown() && ([]() { return RtOptionsVisible(); })(); },
             }},
-#ifdef DETROIT_TEST_TOOLS  // test build only (Dec 3 2026, author: testing tools out of the release)
+#ifdef DETROIT_TEST_TOOLS  // test build only (Dec 3 2026, the author: testing tools out of the release)
             {{
                 .key = "RtPocAoView",
                 .binding = &rt_ao_view,
@@ -7789,7 +7799,7 @@ renodx::utils::settings::Settings rt_settings =
                 .on_change_value = [](float, float) { SyncRtSettings(); },
                 .is_visible = []() { return TuningShown() && ([]() { return RtOptionsVisible(); })(); },
             }},
-#ifdef DETROIT_TEST_TOOLS  // test build only (Dec 3 2026, author: testing tools out of the release)
+#ifdef DETROIT_TEST_TOOLS  // test build only (Dec 3 2026, the author: testing tools out of the release)
             {{
                 .key = "RtPocGiView",
                 .binding = &rt_gi_view,
@@ -8201,7 +8211,7 @@ void UpdateCompareShot(reshade::api::swapchain* swapchain) {
 }
 
 #if defined(DETROIT_EFFECTS_ADDON) && defined(DETROIT_RT_POC) && defined(DETROIT_TEST_TOOLS)
-// Effect sweep (test build, Dec 5 2026; author: "freeze at one spot, and flip through each effect then one final
+// Effect sweep (test build, Dec 5 2026; the author: "freeze at one spot, and flip through each effect then one final
 // composite of all effects together"). Shift + the compare key (F9), or writing dgi-compare-test.txt in the game folder:
 // the camera and the game's time are frozen (Camera Freeze), then one ReShade screenshot per step, each after
 // kCompareSweepSettleFrames so the temporal history (GI, reflections, AO, the upscaler) settles:
@@ -9051,6 +9061,11 @@ void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) {
 }
 
 void OnDestroyDevice(reshade::api::device* device) {
+#ifdef DETROIT_EFFECTS_ADDON
+  // Save the mod's pipeline cache while the device still lives (Dec 7 2026).
+  renodx::games::detroitbecomehuman::dlss::pipeline_disk_cache::Forget(
+      reinterpret_cast<VkDevice>(device->get_native()));
+#endif
   if (auto* swapchain = tracked_swapchain.load(std::memory_order_acquire);
       swapchain != nullptr && swapchain->get_device() != device) {
     return;
@@ -9182,6 +9197,7 @@ void OnPresent(
     renodx::games::detroitbecomehuman::dlss::fg_probe::OnPresent(queue, swapchain);
 #ifdef DETROIT_EFFECTS_ADDON
     renodx::games::detroitbecomehuman::dlss::defrag_alias_fix::Report();
+    renodx::games::detroitbecomehuman::dlss::pipeline_disk_cache::SaveIfIdle();  // Dec 7 2026
 #endif
     if (embedded_hooks_requested_at_startup
         && !bootstrap_setup_attempted.load(std::memory_order_acquire)
@@ -9532,12 +9548,41 @@ void OnPresent(
     TrySaveRequestedReShadeScreenshot(swapchain);
 #if defined(DETROIT_UPSCALER_FSR) && defined(DETROIT_TEST_TOOLS)
     // Frame Capture (Dec 3 2026; dlss/frame_capture.hpp): nothing runs until its key or request file asks.
-    // Test build only (Dec 3 2026, author: testing tools out of the release).
+    // Test build only (Dec 3 2026, the author: testing tools out of the release).
     if (auto* capture_runtime = tracked_effect_runtime.load(std::memory_order_acquire);
         capture_runtime != nullptr && swapchain != nullptr
         && capture_runtime->get_device() == swapchain->get_device()) {
       renodx::games::detroitbecomehuman::dlss::frame_capture::OnPresent(capture_runtime, swapchain);
       renodx::games::detroitbecomehuman::dlss::camera_freeze::OnPresent(capture_runtime->get_hwnd());
+      // Bug watch (Dec 7 2026; dlss/bug_watch.hpp): Caps Lock marks a moment (log block + screenshot), hitches and
+      // frame pacing, crash trace. Test build only.
+      if (const auto mark = renodx::games::detroitbecomehuman::dlss::bug_watch::OnPresent(
+              static_cast<HWND>(capture_runtime->get_hwnd()));
+          mark != 0u) {
+        static constexpr const char* kMarkKeys[] = {
+            "FrameGeneration", "FrameLimit", "FrameLimitFps", "DLSSMode", "ResolutionScalePreset", "AspectRatioMode",
+            "SSGIEnabled", "SSGIQuality", "AOSource", "SSSREnabled", "SSSRCache", "CubemapOcclusion", "ContactShadows",
+            "ContactShadowsLamps", "ContactShadowsLength", "ContactShadowsStrength", "ContactShadowsFlickerFilter",
+            "ContactShadowsBeforeGlass", "ContactShadowsDebugView", "SkinDetail", "DepthOfFieldMode", "RayTracing",
+            "RtPocShadows", "RtPocShadowStrength", "RtPocShadowFilter", "RtPocShadowView", "RtPocAo", "RtPocGi",
+            "RtPocSpecOcc", "RtPocMemory", "UltraShadows", "TextureSharpness"};
+        std::string settings;
+        for (const char* key : kMarkKeys) {
+          char value[64] = {};
+          std::size_t size = sizeof(value);
+          if (reshade::get_config_value(nullptr, "renodx-preset1", key, value, &size)) {
+            settings += std::format("{}{}={}", settings.empty() ? "" : " ", key, value);
+          }
+        }
+        reshade::log::message(reshade::log::level::info,
+                              std::format("Detroit bug watch: MARK {}: settings: {}", mark, settings).c_str());
+        reshade::log::message(
+            reshade::log::level::info,
+            std::format("Detroit bug watch: MARK {}: video memory {}", mark,
+                        renodx::games::detroitbecomehuman::dlss::fg_swapchain::VideoMemoryText())
+                .c_str());
+        capture_runtime->save_screenshot(std::format("MARK-{:02}", mark).c_str());
+      }
     }
     // Cut Pictures (Dec 4 2026 night; dlss/cut_pictures.hpp): off unless dgi-refl-test.txt says "cutpics=1".
     renodx::games::detroitbecomehuman::dlss::cut_pictures::OnPresent(queue, swapchain);
@@ -9885,6 +9930,17 @@ bool AttachAddon(HMODULE h_module) {
 #endif
 #ifdef DETROIT_RT_POC
   // Ray-tracing proof of concept (research build only; needs RtPoc=1).
+#if defined(DETROIT_UPSCALER_FSR) && defined(DETROIT_TEST_TOOLS)
+  // Pipeline timing (Dec 7 2026, test builds; dlss/bug_watch.hpp): the game's pipeline calls through ReShade.
+  reshade::register_event<reshade::addon_event::create_pipeline>(
+      [](reshade::api::device*, reshade::api::pipeline_layout, uint32_t, const reshade::api::pipeline_subobject*) {
+        renodx::games::detroitbecomehuman::dlss::bug_watch::NotePipelineCreateEvent();
+        return false;
+      });
+  reshade::register_event<reshade::addon_event::init_pipeline>(
+      [](reshade::api::device*, reshade::api::pipeline_layout, uint32_t, const reshade::api::pipeline_subobject*,
+         reshade::api::pipeline) { renodx::games::detroitbecomehuman::dlss::bug_watch::NotePipelineInitEvent(); });
+#endif
   renodx::games::detroitbecomehuman::dlss::rt_poc::Use();
   UseRtSettingsWindow();  // the "DGI Ray Tracing" window (Dec 2 pm)
   // RtPoc=4 only (the callback returns at once otherwise): the RT test label.

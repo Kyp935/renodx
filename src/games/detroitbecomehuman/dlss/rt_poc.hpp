@@ -97,7 +97,7 @@ void SetEffectsOn(bool on);
 // The RT pass this frame: 0 none (the game's SSR, or DGI's SSSR when it is on), 1 split (right of
 // ReflectionSplitPercent() ray traced, the left keeps SSSR's or the game's result), 2 ray traced everywhere.
 [[nodiscard]] int ReflectionPassView();
-// Dec 4 2026 (author: "can we make sure all RT options are independent of one another?"): Reflections Shown is Game's
+// Dec 4 2026 (the author: "can we make sure all RT options are independent of one another?"): Reflections Shown is Game's
 // Own (ReflectionPassView() 0) while RT GI, RTAO or RT shadows are on. The RT pass then runs as a support pass
 // (SssrRecordInfo rt_mode 3): the scene update, RT GI and the colour memory, no reflection rays, and the reflection
 // outputs stay the game's or SSSR's. Before, Game's Own stopped the scene, so RTAO / RT shadows fell back to the
@@ -179,7 +179,7 @@ void SetReflectionDenoiseMotionRangeLive(float from_px, float full_px);
 // RtPocShinySkip (read at startup, default 25); dgi-refl-test.txt "shiny=0-100" (test builds; -1 = back to the ini).
 [[nodiscard]] int ReflectionShinySkip();
 void SetReflectionShinySkipLive(int percent);
-// Dec 5 2026 (author: in a glossy LED-wall corridor the off-screen reflections vanished; the rule marked the walls):
+// Dec 5 2026 (the author: in a glossy LED-wall corridor the off-screen reflections vanished; the rule marked the walls):
 // only pixels smoother than this count as mostly reflection, in steps of 0.05 roughness (2 = under 0.10, real
 // mirrors); 0 = any roughness under 0.8 (the Dec 4 rule). RtPocShinyRough (default 2); dgi-refl-test.txt
 // "shinyrough=0-15" (test builds; -1 = back to the ini). sp.extra.z bits 20-23.
@@ -212,7 +212,7 @@ void SetReflectionDenoiseStabilityLive(float value);
 // left out (1); unset = RtPocGhostCopies. Unlike the F7 shot's switch, the pop finder keeps running.
 void SetReflectionGhostCopiesTestLive(int value);
 [[nodiscard]] int ReflectionGhostCopiesTest();
-// The ghost append's wide check (Dec 4 2026 night; author: RTAO showed "a big shadow going right through it vertically",
+// The ghost append's wide check (Dec 4 2026 night; the author: RTAO showed "a big shadow going right through it vertically",
 // gone with the remembered objects off): a remembered copy of a static object that sits a few cm from that object on
 // screen (stored while walking with a camera a few cm off) is that object, not a second copy in front of it. Within
 // a quarter of the object's size, at most 25 cm (detroit_rt_scene_ghost_append). On by default; test builds'
@@ -334,7 +334,7 @@ void TakeShotTimings(double* average_ms, std::uint32_t* samples, int count);
 // restarted (the game's exact camera jumped) or kept; `known` = the exact camera's motion was
 // available (move in micrometres, turn in millidegrees). Counted for the 5-s log line.
 void NoteGameReflectionReset(bool restarted, bool known, std::uint32_t move_um, std::uint32_t turn_mdeg);
-// Dec 4 2026 night (author: after a camera switch "areas of the room darken for a second"): a game reflection reset
+// Dec 4 2026 night (the author: after a camera switch "areas of the room darken for a second"): a game reflection reset
 // whose camera jump was confirmed only on a following frame restarts the RT denoiser then (ssr_capture.hpp). On unless
 // the test builds' dgi-refl-test.txt says "cutlate=0".
 void NoteGameReflectionResetLate(std::uint32_t move_um, std::uint32_t turn_mdeg);
@@ -352,7 +352,7 @@ void SetAoCutSkipLive(bool on);
 [[nodiscard]] bool ReflectionCutBoost();
 void SetReflectionCutBoostLive(bool on);
 
-// ---- Test-build diagnostics (Dec 4 2026, author: "for the next test, can you make sure we have detailed logging to
+// ---- Test-build diagnostics (Dec 4 2026, the author: "for the next test, can you make sure we have detailed logging to
 // catch as much issues as we can"). Every function here does nothing outside the test builds (kTestLogs). ----
 // State changes, logged the moment they happen ("state: ..."): which RT effects run, and why one does not.
 enum class DiagState : int { kEffects = 0, kAo, kGi, kShadows, kCount };
@@ -454,7 +454,7 @@ inline constexpr std::size_t kAoParamsBytes = 128u;
 // DGI's contact-shadow passes (adapter_runtime.cpp: the mask, then darken only the sun's share where the game's own
 // sun shadow map lets the sun in) with the mask traced in the RT scene instead of Bend's screen-space march. The
 // pass traces the last finished scene (as RTAO), its rays moved from this frame's view into that scene's view.
-inline constexpr std::size_t kShadowStatWords = 18u;  // detroit_rt_sun_shadow RtShadowStats
+inline constexpr std::size_t kShadowStatWords = 24u;  // detroit_rt_sun_shadow RtShadowStats (18 until Dec 8 2026)
 // At the pass: `params` = 64 bytes (rows 0-2 of this view -> the scene's view, uvec4 info; zeroed now, written
 // when the game submits `command_buffer`). False: no finished scene.
 [[nodiscard]] bool TakeSceneForPass(VkCommandBuffer command_buffer, void* params, AoSceneInfo* info);
@@ -462,6 +462,15 @@ inline constexpr std::size_t kShadowStatWords = 18u;  // detroit_rt_sun_shadow R
 // RtPocShadowAxes (-1 = chosen by the probe, 0-3 forced).
 [[nodiscard]] bool ShadowsEnabled();
 void SetShadowsLive(int mode);  // the F4 set: -1 by the setting, 0 off, 1 on
+// RT sun shadow takeover test (Dec 8 2026, the author: "Can we take over completely?"): RtPocSunTakeover=1 with
+// RtPocShadows=1, both at start (default 0). The game's sun shadow maps (g_rb2DShadowPassTextures elements 0 and 1)
+// are written with a compare-ALWAYS sampler, so every game shader reads them as "lit"; the RT mask alone shadows the
+// sun. Also the game's light shafts in fog. Until the game restarts, also in Vanilla.
+[[nodiscard]] bool SunTakeoverWanted();
+// The sampler to write in place of the game's sampler for a sun shadow map, or VK_NULL_HANDLE (keep the game's).
+[[nodiscard]] VkSampler SunTakeoverSampler(VkSampler game);
+// True once at least one game sun shadow map descriptor was written with the takeover sampler.
+[[nodiscard]] bool SunTakeoverActive();
 [[nodiscard]] float ShadowAngleDegrees();
 [[nodiscard]] int ShadowAxes();
 // The axis test (3 extra shadow rays per pixel on every 8th frame, against the game's shadow map): off unless
@@ -551,7 +560,7 @@ void SetGiCutEvery(int frames);
 [[nodiscard]] bool GiCutLateNow();
 [[nodiscard]] bool GiCutLate();
 void SetGiCutLateLive(bool on);
-// ---- The RT settings window (Dec 2 pm; author: "all RT options ... their own settings window ... independent of
+// ---- The RT settings window (Dec 2 pm; the author: "all RT options ... their own settings window ... independent of
 // other DGI features"). Live values the window sets (addon.cpp SyncRtSettings); the ini keys stay the same.
 void SetGiMaxFrames(std::uint32_t frames);  // 0 = the ini value (RtPocGiFrames)
 void SetSpecularOcclusionRadius(float metres);  // 0 = the ini value (RtPocSpecOccRadius)
@@ -589,6 +598,26 @@ void SetReflectionAim(bool on);
 // Sets 0-2 as ReflectionPipelineLayout() (compatible with it), set 3 the cubemap pass's set-0 layout.
 [[nodiscard]] VkPipelineLayout ReflectionAimPipelineLayout(const ReflectionTraceInfo& info,
                                                            VkDescriptorSetLayout cube_layout);
+
+// ---- See-through leaves in RT reflections (Dec 8 2026; the author: leaves in RT puddle reflections were flat cards) ----
+// [renodx-preset1] RtPocLeaves (read at start, default 1; with RT reflections). Alpha-tested objects (leaves, fences,
+// hair cards) whose pixel shader's cut-out test was read at pipeline creation get a table entry and are non-opaque in
+// the scene; the reflection trace (detroit_rt_reflect_leaf*) samples the game's own texture at each candidate hit and
+// skips the cut-out parts, as the game's shader does. Every other ray type still treats them as opaque.
+[[nodiscard]] bool LeavesWanted();
+// The game's bindless set (set 1 of its draws: materials b34, textures b12) of the last scene fill, and its layout.
+struct LeafBinding {
+  VkDescriptorSet set = VK_NULL_HANDLE;
+  VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+  std::uint32_t dynamic_count = 0u;  // dynamic descriptors in that layout (bound with offset 0)
+};
+// True when this frame's trace can use the leaf variant (a fill with the game's set and at least one leaf entry).
+[[nodiscard]] bool LeafSetForFrame(LeafBinding* leaf);
+// Sets 0-2 as ReflectionPipelineLayout(), set 3 the cubemap pass's set-0 layout (or an empty one without aiming),
+// set 4 the game's bindless set layout.
+[[nodiscard]] VkPipelineLayout ReflectionLeafPipelineLayout(const ReflectionTraceInfo& info,
+                                                            VkDescriptorSetLayout cube_layout,
+                                                            VkDescriptorSetLayout game_layout);
 
 // ---- Called by the add-on (addon.cpp) -----------------------------------------------
 // Registers the ReShade events (pipelines, draws, index buffers, render passes, present).

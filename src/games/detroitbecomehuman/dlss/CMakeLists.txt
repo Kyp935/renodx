@@ -151,7 +151,7 @@ if(DETROIT_RT_POC)
   target_compile_definitions(detroitbecomehuman-effects PRIVATE DETROIT_RT_POC=1)
 endif()
 
-# Testing tools (Dec 3 2026, author: anything players don't need goes in a testing-only build): the debug views, Frame
+# Testing tools (Dec 3 2026, the author: anything players don't need goes in a testing-only build): the debug views, Frame
 # Capture / Camera Freeze, the RT test label and keys, the looks / motion blur test files, the probes and the test-only
 # ray-tracing ini keys. Off in every release build; on only in the test build (wip\test-build\build-test.cmd, which
 # uses its own build folder because CMake keeps option values).

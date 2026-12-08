@@ -43,6 +43,7 @@
 #include "../../../utils/command_action.hpp"
 #include "../../../utils/data.hpp"
 #include "ao_reader_probe.hpp"  // log only, AoReaderProbe=1 (Dec 3 2026)
+#include "test_tools.hpp"  // kTestLogs (Dec 7 2026, NoteTableGrowth)
 #include "embedded_bootstrap.hpp"
 #include "mapped_read.hpp"
 #include "ssgi_state.hpp"
@@ -94,10 +95,22 @@ struct TableHandleHash {
 struct __declspec(uuid("8b2e4d71-3c5a-4f09-b6e2-7d1a9c4f2e58")) DeviceData {
   std::shared_mutex mutex;
   std::unordered_map<std::uint64_t, Table, TableHandleHash> tables;
+  std::size_t next_growth_log = 1024u;  // NoteTableGrowth (test builds)
 };
 
 inline void Log(reshade::log::level level, const std::string& message) {
   reshade::log::message(level, ("Detroit XeGTAO: " + message).c_str());
+}
+
+// Test builds (Dec 7 2026, review leftover "descriptor-table maps never shrink"): ReShade has no event for the game
+// freeing descriptor sets, so entries are never removed. Vulkan reuses a freed set's handle, so the map should level
+// off at the most sets alive at once. A log line each time the map doubles (from 1024) shows whether it does.
+inline void NoteTableGrowth(DeviceData* data) {
+  if constexpr (!renodx::games::detroitbecomehuman::kTestLogs) return;
+  if (data->tables.size() < data->next_growth_log) return;
+  data->next_growth_log *= 2u;
+  Log(reshade::log::level::info,
+      std::format("descriptor table map grew to {} entries (test build; logged at each doubling).", data->tables.size()));
 }
 
 // Dec 3 2026 (review item 16): binding -> slot through a 64-entry table built at compile time, in place of a
@@ -235,6 +248,7 @@ inline bool OnUpdateTables(
     }
     cached->slots[*index] = ReadSlot(device, update);
   }
+  NoteTableGrowth(data);
   return false;
 }
 
@@ -264,6 +278,7 @@ inline bool OnCopyTables(
     if (found != data->tables.end()) slot = found->second.slots[*src];
     data->tables[copy.dest_table.handle].slots[*dst] = slot;
   }
+  NoteTableGrowth(data);
   return false;
 }
 

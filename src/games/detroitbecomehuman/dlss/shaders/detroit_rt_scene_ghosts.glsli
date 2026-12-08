@@ -42,8 +42,8 @@ layout(set = 2, binding = 5, std430) readonly buffer RtSceneFrame {
   float camera_off_turn;  // ... and turned (radians); 0 otherwise
   uint ghost_budget;      // ghosts kept by importance (detroit_rt_scene_ghost_budget; 0 = no budget)
   float ghost_reach;      // m: ghosts whose nearest point is further from the camera are left out (0 = all)
-  uint frame_pad1;
-  uint frame_pad2;
+  float tan_half_x;  // Dec 8 2026: the game's camera, tan of half the field of view (0 = not known): remembered
+  float tan_half_y;  // copies wholly inside the view cast no RT sun shadow (ghost_append)
 } rt_frame;
 
 struct RtGhost {
@@ -97,6 +97,10 @@ layout(set = 2, binding = 6, std430) buffer RtGhostState {
   // Written by detroit_rt_scene_bounds with the radius; not cleared with the table (rt_poc.cpp
   // kGhostBoxOffset).
   vec4 ghost_box[kGhostIds];
+  // Per mesh id the last fill that appended it as a ghost (Dec 8 2026; the author: remembered scenery left the reflections
+  // too fast). Read back by the CPU: the mesh store drops meshes the remembered objects still use last
+  // (rt_poc.cpp EvictLeastUsed). Not cleared with the table.
+  uint ghost_used_fill[kGhostIds];
 } rt_ghost_state;
 
 // The importance bucket of a ghost (higher = more important): half-octave steps of radius / distance.

@@ -3225,7 +3225,7 @@ void CheckCameraCutReset(bool game_reset, bool cut_reset) {
 }
 
 #if defined(DETROIT_UPSCALER_FSR) && defined(DETROIT_TEST_TOOLS)
-// "stillkeep=1" (test builds, Dec 4 2026 night; sssr_state.hpp g_keep_still_reset; Off by default). author: "false
+// "stillkeep=1" (test builds, Dec 4 2026 night; sssr_state.hpp g_keep_still_reset; Off by default). the author: "false
 // camera cuts while just walking", the angle unchanged. The cut pictures (cut_pictures.hpp) showed the game resetting
 // the upscaler's history with the camera still (cut-20, aquarium hallway) and the frame after it smeared. Here, at a
 // reset (reset is true), this frame's own camera (matched by its jitter) is compared with the last evaluated frame's:
@@ -3312,7 +3312,7 @@ void CheckCameraCutReset(bool game_reset, bool cut_reset) {
 #endif
 
 #ifdef DETROIT_UPSCALER_FSR
-// The camera cut check (Dec 5 2026; author: "sometimes when I'm walking the image gets blurry for a second", then "I
+// The camera cut check (Dec 5 2026; the author: "sometimes when I'm walking the image gets blurry for a second", then "I
 // think all our features should have that check, that way it's easier to know when these false camera cuts are
 // happening and we can pinpoint it"). One check for every history DGI keeps across frames: DLSS / FSR, GI, contact
 // shadows and frame generation (all take this frame's upscaler reset), and the SSSR reflections (ssr_capture.hpp reads
@@ -4247,6 +4247,8 @@ struct PassProbeState {
   // The game's sun shadow maps per descriptor set (from descriptor writes).
   std::unordered_map<std::uint64_t, ShadowTextureDescriptors> shadow_sets;
   std::unordered_map<std::uint64_t, std::vector<ShadowTemplateEntry>> shadow_templates;
+  // The data size those templates read (all their entries), for the sun takeover test's copy (Dec 8 2026).
+  std::unordered_map<std::uint64_t, std::size_t> shadow_template_bytes;
   std::atomic<std::uint32_t> shadow_logged = 0u;
   std::atomic<std::uint32_t> shadow_fallback_logged = 0u;
   std::array<std::uint64_t, 3u> last_shadow_logged = {};  // known, view 0, view 1 (under mutex)
@@ -5915,6 +5917,75 @@ void ProbePassConstants(
   }
 }
 
+#ifdef DETROIT_RT_POC
+// The RT sun shadow takeover test (Dec 8 2026, rt_poc::SunTakeoverWanted): writes of binding 19 elements 0 and 1 (the
+// game's sun shadow maps) get rt_poc's compare-ALWAYS sampler in place of the game's depth-compare sampler. Returns the
+// writes to pass on (a patched copy in out_writes / out_images, or the game's own when nothing matched).
+const VkWriteDescriptorSet* TakeoverShadowWrites(std::uint32_t count, const VkWriteDescriptorSet* writes,
+                                                 std::vector<VkWriteDescriptorSet>& out_writes,
+                                                 std::vector<VkDescriptorImageInfo>& out_images) {
+  if (writes == nullptr || count == 0u) return writes;
+  const auto matches = [](const VkWriteDescriptorSet& w) {
+    return w.dstBinding == kShadowTexturesBinding && w.pImageInfo != nullptr && w.dstArrayElement < 2u
+           && w.descriptorCount != 0u && w.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+  };
+  std::size_t needed = 0u;
+  for (std::uint32_t i = 0u; i < count; ++i) {
+    if (matches(writes[i])) needed += writes[i].descriptorCount;
+  }
+  if (needed == 0u) return writes;
+  try {
+    out_writes.assign(writes, writes + count);
+    out_images.reserve(needed);  // no reallocation below: the pointers into it stay valid
+    bool changed = false;
+    for (auto& w : out_writes) {
+      if (!matches(w)) continue;
+      const std::size_t start = out_images.size();
+      out_images.insert(out_images.end(), w.pImageInfo, w.pImageInfo + w.descriptorCount);
+      for (std::uint32_t element = w.dstArrayElement; element < 2u && element - w.dstArrayElement < w.descriptorCount;
+           ++element) {
+        auto& info = out_images[start + (element - w.dstArrayElement)];
+        const VkSampler ours = rt_poc::SunTakeoverSampler(info.sampler);
+        if (ours != VK_NULL_HANDLE) {
+          info.sampler = ours;
+          changed = true;
+        }
+      }
+      w.pImageInfo = out_images.data() + start;
+    }
+    return changed ? out_writes.data() : writes;
+  } catch (...) {
+    return writes;
+  }
+}
+
+// Bytes a descriptor update template reads from its data for one entry (Dec 8 2026, the takeover test's copy).
+[[nodiscard]] std::size_t TemplateEntryEnd(const VkDescriptorUpdateTemplateEntry& entry) {
+  if (entry.descriptorCount == 0u) return entry.offset;
+  if (entry.descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) return entry.offset + entry.descriptorCount;
+  std::size_t bytes = sizeof(VkDescriptorBufferInfo);
+  switch (entry.descriptorType) {
+    case VK_DESCRIPTOR_TYPE_SAMPLER:
+    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+      bytes = sizeof(VkDescriptorImageInfo);
+      break;
+    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+      bytes = sizeof(VkBufferView);
+      break;
+    case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+      bytes = sizeof(VkAccelerationStructureKHR);
+      break;
+    default:
+      break;
+  }
+  return entry.offset + static_cast<std::size_t>(entry.descriptorCount - 1u) * entry.stride + bytes;
+}
+#endif
+
 VKAPI_ATTR VkResult VKAPI_CALL LayerCreateDynamicDescriptorUpdateTemplate(
     VkDevice device,
     const VkDescriptorUpdateTemplateCreateInfo* create_info,
@@ -5988,8 +6059,16 @@ VKAPI_ATTR VkResult VKAPI_CALL LayerCreateDynamicDescriptorUpdateTemplate(
     }
     if (!shadow_entries.empty()) {
       probe.shadow_templates[ToOpaque(*descriptor_update_template)] = std::move(shadow_entries);
+#ifdef DETROIT_RT_POC
+      std::size_t bytes = 0u;
+      for (std::uint32_t index = 0u; index < create_info->descriptorUpdateEntryCount; ++index) {
+        bytes = std::max(bytes, TemplateEntryEnd(create_info->pDescriptorUpdateEntries[index]));
+      }
+      probe.shadow_template_bytes[ToOpaque(*descriptor_update_template)] = bytes;
+#endif
     } else {
       probe.shadow_templates.erase(ToOpaque(*descriptor_update_template));
+      probe.shadow_template_bytes.erase(ToOpaque(*descriptor_update_template));
     }
   }
 
@@ -6034,6 +6113,7 @@ VKAPI_ATTR void VKAPI_CALL LayerDestroyDynamicDescriptorUpdateTemplate(
     probe.templates.erase(ToOpaque(descriptor_update_template));
     probe.light_templates.erase(ToOpaque(descriptor_update_template));
     probe.shadow_templates.erase(ToOpaque(descriptor_update_template));
+    probe.shadow_template_bytes.erase(ToOpaque(descriptor_update_template));
   }
 #ifdef DETROIT_RT_POC
   rt_poc::OnTemplateDestroyed(descriptor_update_template);
@@ -6057,7 +6137,10 @@ VKAPI_ATTR void VKAPI_CALL LayerUpdateDynamicDescriptorSetWithTemplate(
 
 #ifdef DETROIT_RT_POC
   rt_poc::OnTemplateUpdate(descriptor_set, descriptor_update_template, descriptor_data);
+  std::size_t takeover_bytes = 0u;
+  std::vector<std::byte> takeover_data;
 #endif
+  const void* passed_data = descriptor_data;  // the game's data, or the takeover test's patched copy
   if (descriptor_data != nullptr) {
     std::optional<std::size_t> pass_offset;
     std::array<std::optional<std::size_t>, 2u> light_offsets = {};
@@ -6074,7 +6157,42 @@ VKAPI_ATTR void VKAPI_CALL LayerUpdateDynamicDescriptorSetWithTemplate(
       if (cluster != probe.cluster_templates.end()) cluster_offsets = cluster->second;
       const auto shadows = probe.shadow_templates.find(ToOpaque(descriptor_update_template));
       if (shadows != probe.shadow_templates.end()) shadow_entries = shadows->second;
+#ifdef DETROIT_RT_POC
+      const auto bytes = probe.shadow_template_bytes.find(ToOpaque(descriptor_update_template));
+      if (bytes != probe.shadow_template_bytes.end()) takeover_bytes = bytes->second;
+#endif
     }
+#ifdef DETROIT_RT_POC
+    // The RT sun shadow takeover test (Dec 8 2026, off by default): a copy of the data with rt_poc's compare-ALWAYS
+    // sampler for the sun shadow maps (binding 19, elements 0 and 1).
+    if (!shadow_entries.empty() && takeover_bytes != 0u && rt_poc::SunTakeoverWanted()) {
+      try {
+        bool changed = false;
+        for (const auto& shadow : shadow_entries) {
+          for (std::uint32_t element = shadow.first_element;
+               element < 2u && element - shadow.first_element < shadow.count; ++element) {
+            const std::size_t at =
+                shadow.offset + static_cast<std::size_t>(element - shadow.first_element) * shadow.stride;
+            if (at + sizeof(VkDescriptorImageInfo) > takeover_bytes) continue;
+            VkDescriptorImageInfo info = {};
+            std::memcpy(&info, static_cast<const std::byte*>(descriptor_data) + at, sizeof(info));
+            const VkSampler ours = rt_poc::SunTakeoverSampler(info.sampler);
+            if (ours == VK_NULL_HANDLE) continue;
+            if (!changed) {
+              takeover_data.assign(static_cast<const std::byte*>(descriptor_data),
+                                   static_cast<const std::byte*>(descriptor_data) + takeover_bytes);
+              changed = true;
+            }
+            info.sampler = ours;
+            std::memcpy(takeover_data.data() + at, &info, sizeof(info));
+          }
+        }
+        if (changed) passed_data = takeover_data.data();
+      } catch (...) {
+        passed_data = descriptor_data;
+      }
+    }
+#endif
     for (const auto& shadow : shadow_entries) {
       for (std::uint32_t element = 0u; element < 2u; ++element) {
         if (element < shadow.first_element || element - shadow.first_element >= shadow.count) {
@@ -6118,10 +6236,10 @@ VKAPI_ATTR void VKAPI_CALL LayerUpdateDynamicDescriptorSetWithTemplate(
       .device = device,
       .template_descriptor_set = descriptor_set,
       .descriptor_update_template = descriptor_update_template,
-      .template_data = descriptor_data,
+      .template_data = passed_data,
   };
   state->next_update_descriptor_set_with_template(
-      device, descriptor_set, descriptor_update_template, descriptor_data);
+      device, descriptor_set, descriptor_update_template, passed_data);
   current = previous;
 }
 
@@ -6308,6 +6426,12 @@ VKAPI_ATTR void VKAPI_CALL LayerUpdateDynamicConstantBufferDescriptorSets(
   ObserveShadowDescriptorCopies(descriptor_copy_count, descriptor_copies);
 #ifdef DETROIT_RT_POC
   rt_poc::OnDescriptorWrites(descriptor_write_count, descriptor_writes, descriptor_copy_count, descriptor_copies);
+  // The RT sun shadow takeover test (Dec 8 2026, off by default): the sun shadow maps' sampler becomes ours.
+  std::vector<VkWriteDescriptorSet> takeover_writes;
+  std::vector<VkDescriptorImageInfo> takeover_images;
+  if (rt_poc::SunTakeoverWanted()) {
+    descriptor_writes = TakeoverShadowWrites(descriptor_write_count, descriptor_writes, takeover_writes, takeover_images);
+  }
 #endif
 
   auto& current = GetCurrentDynamicDescriptorUpdateScope();
@@ -9538,7 +9662,7 @@ void TraceXegtaoOnce(const char* prefix, const char* reason) {
   }
 }
 
-// AO Temporal Filter (Dec 2 2026 evening; author: item 4, "last frame's camera at the AO pass"; "I want all features to
+// AO Temporal Filter (Dec 2 2026 evening; the author: item 4, "last frame's camera at the AO pass"; "I want all features to
 // use as much information from the game as possible"): this frame's view -> the previous AO frame's view, from the
 // game's own S_PASS (its _mView / _mInvView and _mPreviousFrameMatrices[0]._mView, kept by the camera snapshots).
 // The AO's field of view (its HBAO projection) picks the main camera's snapshots (other views of the same size have

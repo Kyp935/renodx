@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "test_tools.hpp"  // kTestLogs (Dec 5 2026: the SSSR pass times line)
+#include "pipeline_disk_cache.hpp"  // saved cache for our own pipelines (Dec 7 2026)
 #include "embed/detroit_sssr_cache_clear.h"
 #include "embed/detroit_sssr_cache_fill.h"
 #include "embed/detroit_sssr_cache_reproject.h"
@@ -35,6 +36,8 @@
 #include "embed/detroit_rt_memory_resolve.h"
 #include "embed/detroit_rt_reflect.h"
 #include "embed/detroit_rt_reflect_aim.h"
+#include "embed/detroit_rt_reflect_aim_leaf.h"
+#include "embed/detroit_rt_reflect_leaf.h"
 #include "rt_poc.hpp"
 #endif
 
@@ -70,6 +73,11 @@ alignas(std::uint32_t) constexpr auto kRtReflectSpirv =
 // ... with cubemap aiming (RtPocAim=1): set 3 is the game's cubemap pass's set 0.
 alignas(std::uint32_t) constexpr auto kRtReflectAimSpirv =
     ToSpirvWords(__detroit_rt_reflect_aim_base);
+// ... with see-through leaves (Dec 8 2026, RtPocLeaves): set 4 is the game's bindless set (rt::LeafSetForFrame).
+alignas(std::uint32_t) constexpr auto kRtReflectLeafSpirv = ToSpirvWords(__detroit_rt_reflect_leaf_base);
+alignas(std::uint32_t) constexpr auto kRtReflectAimLeafSpirv = ToSpirvWords(__detroit_rt_reflect_aim_leaf_base);
+static_assert(kRtReflectLeafSpirv.front() == UINT32_C(0x07230203));
+static_assert(kRtReflectAimLeafSpirv.front() == UINT32_C(0x07230203));
 // ... and its colour memory fill (after the trace).
 alignas(std::uint32_t) constexpr auto kRtMemoryFillSpirv =
     ToSpirvWords(__detroit_rt_memory_fill_base);
@@ -223,6 +231,12 @@ struct SssrRuntime::Impl {
   std::array<VkPipeline, 2> rt_aim_pipelines = {};
   std::array<VkPipelineLayout, 2> rt_aim_layouts = {};
   bool rt_aim_failed = false;
+  // ... with see-through leaves (Dec 8 2026): plain and aimed, per view variant.
+  std::array<VkPipeline, 2> rt_leaf_pipelines = {};
+  std::array<VkPipelineLayout, 2> rt_leaf_layouts = {};
+  std::array<VkPipeline, 2> rt_leaf_aim_pipelines = {};
+  std::array<VkPipelineLayout, 2> rt_leaf_aim_layouts = {};
+  bool rt_leaf_failed = false;
   // ... its colour memory fill (same layout as the plain trace), and the record number it stamps.
   VkPipeline rt_memory_pipeline = VK_NULL_HANDLE;
   VkPipelineLayout rt_memory_layout = VK_NULL_HANDLE;
@@ -984,8 +998,9 @@ struct SssrRuntime::Impl {
         VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0u, stage,
         layout != VK_NULL_HANDLE ? layout : pipeline_layout, VK_NULL_HANDLE, 0};
     const VkResult result = procedures.create_compute_pipelines(
-        device, VK_NULL_HANDLE, 1u, &pipeline_info, nullptr, pipeline);
+        device, pipeline_disk_cache::Get(device, get_device_proc_addr), 1u, &pipeline_info, nullptr, pipeline);
     procedures.destroy_shader_module(device, module, nullptr);
+    if (result == VK_SUCCESS) pipeline_disk_cache::NoteCreated(spirv.data(), spirv.size_bytes());
     return result == VK_SUCCESS ? true : Fail("vkCreateComputePipelines failed");
   }
 
@@ -1015,7 +1030,7 @@ struct SssrRuntime::Impl {
 #ifdef DETROIT_RT_POC
     // The current RT pass pipelines (their layouts belong to rt_poc). Ones replaced earlier were kept
     // for frames in flight and are not tracked.
-    for (auto* list : {&rt_trace_pipelines, &rt_aim_pipelines}) {
+    for (auto* list : {&rt_trace_pipelines, &rt_aim_pipelines, &rt_leaf_pipelines, &rt_leaf_aim_pipelines}) {
       for (auto& pipeline : *list) {
         if (pipeline != VK_NULL_HANDLE) procedures.destroy_pipeline(device, pipeline, nullptr);
         pipeline = VK_NULL_HANDLE;
@@ -1023,6 +1038,8 @@ struct SssrRuntime::Impl {
     }
     rt_trace_layouts = {};
     rt_aim_layouts = {};
+    rt_leaf_layouts = {};
+    rt_leaf_aim_layouts = {};
     if (rt_memory_pipeline != VK_NULL_HANDLE) procedures.destroy_pipeline(device, rt_memory_pipeline, nullptr);
     rt_memory_pipeline = VK_NULL_HANDLE;
     rt_memory_layout = VK_NULL_HANDLE;
@@ -1395,7 +1412,7 @@ struct SssrRuntime::Impl {
     namespace rt = renodx::games::detroitbecomehuman::dlss::rt_poc;
     const auto& proc = procedures;
     const bool full = info.rt_mode == 1u;
-    // rt_mode 3 (Dec 4 2026, author: "all features need to run independent of each other"): the support pass. The
+    // rt_mode 3 (Dec 4 2026, the author: "all features need to run independent of each other"): the support pass. The
     // reflections show the game's own (or SSSR's), RT GI / RTAO / RT shadows are on: the scene update, RT GI and the
     // colour memory run, the reflection trace does not, and the reflection outputs and denoiser are left alone.
     const bool support = info.rt_mode == 3u;
@@ -1558,6 +1575,40 @@ struct SssrRuntime::Impl {
       }
     }
 
+    // See-through leaves (Dec 8 2026): the same trace with the game's bindless set as set 4 (its alpha-tested objects
+    // are non-opaque in the scene; the trace samples their cut-out textures). Without the game's set yet, or on any
+    // failure, the trace above runs (it treats them as opaque).
+    VkDescriptorSet leaf_set = VK_NULL_HANDLE;
+    std::uint32_t leaf_dynamic = 0u;
+    rt::LeafBinding leaf;
+    if (!support && !rt_leaf_failed && rt::LeafSetForFrame(&leaf)) {
+      const bool aimed = aim_set != VK_NULL_HANDLE;
+      const VkPipelineLayout leaf_layout =
+          rt::ReflectionLeafPipelineLayout(rt_info, aimed ? aim.set_layout : VK_NULL_HANDLE, leaf.layout);
+      if (leaf_layout != VK_NULL_HANDLE) {
+        auto& leaf_pipeline = (aimed ? rt_leaf_aim_pipelines : rt_leaf_pipelines)[variant];
+        auto& leaf_pipeline_layout = (aimed ? rt_leaf_aim_layouts : rt_leaf_layouts)[variant];
+        if (leaf_pipeline == VK_NULL_HANDLE || leaf_pipeline_layout != leaf_layout) {
+          leaf_pipeline = VK_NULL_HANDLE;  // an old one may be in flight: kept
+          const bool made = aimed ? CreatePipeline(kRtReflectAimLeafSpirv, &leaf_pipeline, split, leaf_layout)
+                                  : CreatePipeline(kRtReflectLeafSpirv, &leaf_pipeline, split, leaf_layout);
+          if (made) {
+            leaf_pipeline_layout = leaf_layout;
+          } else {
+            rt_leaf_failed = true;
+            leaf_pipeline = VK_NULL_HANDLE;
+            rt::LogText("leaves: the see-through leaves trace could not be created; the plain trace runs");
+          }
+        }
+        if (leaf_pipeline != VK_NULL_HANDLE) {
+          bound_pipeline = leaf_pipeline;
+          bound_layout = leaf_layout;
+          leaf_set = leaf.set;
+          leaf_dynamic = leaf.dynamic_count;
+        }
+      }
+    }
+
     // Denoiser state (ray traced everywhere only). The history must be the RT pass's own.
     bool denoise_active = false;
     bool denoise_history = false;
@@ -1679,6 +1730,11 @@ struct SssrRuntime::Impl {
       if (aim_set != VK_NULL_HANDLE) {
         proc.cmd_bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, bound_layout, 3u, 1u,
                                       &aim_set, 3u, aim_dynamic.data());
+      }
+      if (leaf_set != VK_NULL_HANDLE) {  // see-through leaves: the game's bindless set (dynamic offsets 0)
+        const std::vector<std::uint32_t> zeros(leaf_dynamic, 0u);
+        proc.cmd_bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, bound_layout, 4u, 1u, &leaf_set,
+                                      leaf_dynamic, zeros.empty() ? nullptr : zeros.data());
       }
       proc.cmd_dispatch(command_buffer, info.groups_x, info.groups_y, 1u);
     }

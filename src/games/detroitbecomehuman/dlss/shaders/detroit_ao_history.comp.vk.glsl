@@ -1,6 +1,6 @@
 #version 460
 
-// Detroit AO history (all builds, Dec 2 2026; Ambient Occlusion "Temporal Filter", Off by default; author: item 4,
+// Detroit AO history (all builds, Dec 2 2026; Ambient Occlusion "Temporal Filter", Off by default; the author: item 4,
 // "last frame's camera at the AO pass"). Runs after the XeGTAO / CORTAO / GT-VBAO main pass when the filter is
 // on: each pixel's AO is blended with its own value from earlier frames, found by following the game's camera, so
 // the AO's per-frame noise (its noise pattern changes every frame) settles before the denoise and DLSS / FSR.

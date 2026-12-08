@@ -95,7 +95,7 @@ void main() {
   ivec2 rt_size = textureSize(RtGi, 0);
   vec2 p = (vec2(pixel) + 0.5) / vec2(size) * vec2(rt_size) - 0.5;
 
-  // History fix (Dec 3 2026, author: "the GI is very noisy"). Sources: NVIDIA NRD's ReLAX "history fix" and ReBLUR's
+  // History fix (Dec 3 2026, the author: "the GI is very noisy"). Sources: NVIDIA NRD's ReLAX "history fix" and ReBLUR's
   // pre-pass: a pixel whose history is short (after a camera cut, behind something that moved, at the screen edge
   // while turning) has only this frame's 1-2 rays, so it averages the samples around it over a disk (NRD: Poisson;
   // ours: a golden-angle spiral) that turns every pixel and frame, with weights that keep the samples on this
@@ -106,7 +106,7 @@ void main() {
   // the disk is measured in RT samples (most pc.extra2.z); the plane comes from the depth slopes as in the SVGF
   // pass (detroit_ssgi_svgf).
   //
-  // Seamless gather (Dec 5 2026, extra2.y bit 3; author: "make it look good at the maximum 4 rays", then "something you
+  // Seamless gather (Dec 5 2026, extra2.y bit 3; the author: "make it look good at the maximum 4 rays", then "something you
   // did introduced tiling"). Screen probes (Lumen, SIGGRAPH 2022; AMD GI-1.0) and our tile ray sharing gave each
   // sample the rays of its neighbours on the same surface; on one plane that is the same as averaging the neighbours'
   // results, which this disk does, but centred on every pixel and turned every frame, so there are no tile edges.
@@ -167,7 +167,7 @@ void main() {
   ivec2 base = ivec2(floor(p));
   vec2 f = p - vec2(base);
 
-  // Spike filter at the RT samples' own scale (Dec 3-4 2026; author: "fine grain / speckle", worst in dark rooms).
+  // Spike filter at the RT samples' own scale (Dec 3-4 2026; the author: "fine grain / speckle", worst in dark rooms).
   // A sample whose 1-2 rays met a lamp or a lit window carries many times the light of the samples around it; in a
   // dark room, after the game's exposure, such a sample pops for a frame and the history keeps a fading speck.
   // The temporal pass already holds each pixel to its brightest neighbour (detroit_ssgi_temporal, "spike removal"),
@@ -221,7 +221,7 @@ void main() {
   }
   vec3 gi = weight_sum > 1.0e-3 ? sum / weight_sum : nearest;
   if (any(isnan(gi)) || any(isinf(gi))) gi = vec3(0.0);
-  // Unknown light (Dec 4 2026; author: camera cuts show "Lighting shifts"): no tap found a colour (detroit_rt_gi: a hit
+  // Unknown light (Dec 4 2026; the author: camera cuts show "Lighting shifts"): no tap found a colour (detroit_rt_gi: a hit
   // without any colour is unknown, not black), yet this wrote black, which the temporal pass took as a real sample.
   // After a cut to a view whose colours are not learned yet, many pixels went black and brightened again as the
   // colour memory learned them (clearing the learned colours on a still camera: the bounce light fell 23 % in one

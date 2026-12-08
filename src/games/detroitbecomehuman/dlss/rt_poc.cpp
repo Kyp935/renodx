@@ -55,6 +55,7 @@
 #include "rt_poc.hpp"
 #include "albedo_probe.hpp"
 #include "test_tools.hpp"  // kTestLogs (Dec 3 2026)
+#include "pipeline_disk_cache.hpp"  // saved cache for our own pipelines (Dec 7 2026)
 #include "gpu_crash.hpp"  // GPU crash reporter marks (Dec 5 2026, test build only)
 
 #include <Windows.h>
@@ -123,7 +124,7 @@ namespace embedded = renodx::games::detroitbecomehuman::dlss::embedded;
 namespace ssgi_state = renodx::games::detroitbecomehuman::dlss::ssgi;
 namespace sssr = renodx::games::detroitbecomehuman::dlss::sssr;
 
-// [renodx-preset1] reads (Dec 3 2026, author: testing tools out of the release). The release build reads only the
+// [renodx-preset1] reads (Dec 3 2026, the author: testing tools out of the release). The release build reads only the
 // player settings (the "DGI Ray Tracing" window and the launcher's Ray Tracing page); every other RtPoc* key (test
 // modes, probes, tuning knobs, the test label) keeps its default there. The test build (DETROIT_TEST_TOOLS) reads
 // them all, as before.
@@ -190,7 +191,7 @@ void Log(const std::string& text) {
   reshade::log::message(reshade::log::level::info, ("Detroit RT PoC: " + text).c_str());
 }
 
-// Test build only (Dec 3 2026, author: testing data and probes out of the player builds): the 5-s summaries,
+// Test build only (Dec 3 2026, the author: testing data and probes out of the player builds): the 5-s summaries,
 // checks and probe lines. Their counters still run and reset as before; only the line is left out.
 void TestLog(const std::string& text) {
   if constexpr (renodx::games::detroitbecomehuman::kTestLogs) Log(text);
@@ -402,6 +403,62 @@ void ProbeNoteSetLayout(VkDescriptorSetLayout layout, const VkDescriptorSetLayou
   layouts.probe_sets[Opaque(layout)] = std::move(entry);
 }
 
+// RT sun shadow takeover test (Dec 8 2026; rt_poc.hpp SunTakeoverWanted): the game's depth-compare samplers (its
+// shadow-map samplers) and ours, which compares with ALWAYS, so a shadow-map read gives 1 (lit) everywhere.
+std::mutex g_takeover_mutex;
+std::unordered_set<std::uint64_t> g_compare_samplers;
+std::atomic<std::uint64_t> g_takeover_sampler{0u};
+std::atomic<std::uint64_t> g_takeover_swaps{0u};
+std::atomic<std::uint32_t> g_takeover_logs{0u};
+constexpr std::uint32_t kTakeoverBinding = 19u;  // the lit materials' g_rb2DShadowPassTextures[] (set 1)
+
+// See-through leaves (Dec 8 2026; rt_poc.hpp LeavesWanted): the game's bindless set layout (set 1 of its draws:
+// g_rb2DTextures b12, g_rbMaterials_Buffer b34, g_rbVertices b39), made with the compute stage added to b12 and b34
+// so the reflection trace can read them, and its dynamic descriptor count.
+constexpr std::uint32_t kLeafTextureBinding = 12u;
+constexpr std::uint32_t kLeafMaterialBinding = 34u;
+constexpr std::uint32_t kLeafVertexBinding = 39u;
+// Dec 8 2026 (first test: 55 such layouts, one per pipeline family, and only the newest was accepted, so no draw had
+// leaf data): every one is kept, with its dynamic descriptor count.
+std::shared_mutex g_leaf_layouts_mutex;
+std::unordered_map<std::uint64_t, std::uint32_t> g_leaf_set_layouts;  // layout -> dynamic descriptors
+// Dec 8 2026 (GPU crash with leaves on): layout -> descriptors in its texture array (b12, high word) and material
+// array (b34, low word); the trace never indexes past them.
+std::unordered_map<std::uint64_t, std::uint64_t> g_leaf_layout_counts;
+std::atomic<std::uint32_t> g_leaf_set_layouts_seen{0u};
+
+VKAPI_ATTR VkResult VKAPI_CALL HookCreateSampler(VkDevice device, const VkSamplerCreateInfo* info,
+                                                 const VkAllocationCallbacks* allocator, VkSampler* sampler) {
+  const auto next = g_vk.create_sampler;
+  if (next == nullptr) return VK_ERROR_INITIALIZATION_FAILED;  // never handed out without it
+  const VkResult result = next(device, info, allocator, sampler);
+  if (result != VK_SUCCESS || info == nullptr || sampler == nullptr || *sampler == VK_NULL_HANDLE
+      || info->compareEnable != VK_TRUE) {
+    return result;
+  }
+  try {
+    const std::lock_guard lock(g_takeover_mutex);
+    g_compare_samplers.insert(Opaque(*sampler));
+    if (g_takeover_sampler.load(std::memory_order_acquire) == 0u) {
+      VkSamplerCreateInfo ours = *info;
+      ours.pNext = nullptr;
+      ours.compareOp = VK_COMPARE_OP_ALWAYS;
+      VkSampler made = VK_NULL_HANDLE;
+      const VkResult made_result = next(device, &ours, nullptr, &made);
+      if (made_result == VK_SUCCESS && made != VK_NULL_HANDLE) {
+        g_takeover_sampler.store(Opaque(made), std::memory_order_release);
+      }
+      Log(std::format("sun takeover: the game's first depth-compare sampler (compare op {}, filter {}, address {}); "
+                      "ours (compare ALWAYS = lit) {}",
+                      static_cast<int>(info->compareOp), static_cast<int>(info->magFilter),
+                      static_cast<int>(info->addressModeU),
+                      made_result == VK_SUCCESS ? "made" : std::format("failed ({})", static_cast<int>(made_result))));
+    }
+  } catch (...) {
+  }
+  return result;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL HookCreateDescriptorSetLayout(
     VkDevice device,
     const VkDescriptorSetLayoutCreateInfo* info,
@@ -409,8 +466,101 @@ VKAPI_ATTR VkResult VKAPI_CALL HookCreateDescriptorSetLayout(
     VkDescriptorSetLayout* layout) {
   const auto next = g_vk.create_set_layout;
   if (next == nullptr) return VK_ERROR_INITIALIZATION_FAILED;  // never handed out without it
-  const VkResult result = next(device, info, allocator, layout);
+  // The takeover test: a shadow-map binding with immutable samplers ignores the sampler of a descriptor write, so its
+  // first two samplers are swapped here (a copy of the create info).
+  const VkDescriptorSetLayoutCreateInfo* create_info = info;
+  VkDescriptorSetLayoutCreateInfo takeover_info = {};
+  std::vector<VkDescriptorSetLayoutBinding> takeover_bindings;
+  std::vector<VkSampler> takeover_samplers;
+  if (info != nullptr && info->pBindings != nullptr && SunTakeoverWanted()) {
+    try {
+      for (std::uint32_t i = 0u; i < info->bindingCount; ++i) {
+        const auto& b = info->pBindings[i];
+        if (b.binding != kTakeoverBinding || b.descriptorType != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+            || b.pImmutableSamplers == nullptr || b.descriptorCount == 0u) {
+          continue;
+        }
+        takeover_bindings.assign(info->pBindings, info->pBindings + info->bindingCount);
+        takeover_samplers.assign(b.pImmutableSamplers, b.pImmutableSamplers + b.descriptorCount);
+        std::uint32_t swapped = 0u;
+        for (std::uint32_t k = 0u; k < 2u && k < b.descriptorCount; ++k) {
+          const VkSampler ours = SunTakeoverSampler(takeover_samplers[k]);
+          if (ours != VK_NULL_HANDLE) {
+            takeover_samplers[k] = ours;
+            ++swapped;
+          }
+        }
+        takeover_bindings[i].pImmutableSamplers = takeover_samplers.data();
+        takeover_info = *info;
+        takeover_info.pBindings = takeover_bindings.data();
+        if (swapped != 0u) create_info = &takeover_info;
+        if (g_takeover_logs.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+          Log(std::format("sun takeover: a set layout with immutable samplers at binding 19 ({} of them): {} swapped",
+                          b.descriptorCount, swapped));
+        }
+        break;
+      }
+    } catch (...) {
+      create_info = info;
+    }
+  }
+  // See-through leaves: the game's bindless layout gets the compute stage on its textures and materials (the
+  // reflection trace binds the game's set as its set 4). Only the stage flags change.
+  bool leaf_layout = false;
+  std::uint32_t leaf_dynamic = 0u;
+  std::uint32_t leaf_texture_count = 0u, leaf_material_count = 0u;
+  if (info != nullptr && info->pBindings != nullptr && LeavesWanted()) {
+    try {
+      bool textures = false, materials = false, vertices = false;
+      for (std::uint32_t i = 0u; i < info->bindingCount; ++i) {
+        const auto& b = info->pBindings[i];
+        if (b.binding == kLeafTextureBinding && b.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) textures = true;
+        if (b.binding == kLeafMaterialBinding && b.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) materials = true;
+        if (b.binding == kLeafVertexBinding && b.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) vertices = true;
+        if (IsDynamicBuffer(b.descriptorType)) leaf_dynamic += b.descriptorCount;
+        if (b.binding == kLeafTextureBinding) leaf_texture_count = b.descriptorCount;
+        if (b.binding == kLeafMaterialBinding) leaf_material_count = b.descriptorCount;
+      }
+      if (textures && materials && vertices) {
+        if (create_info != &takeover_info) {
+          takeover_bindings.assign(info->pBindings, info->pBindings + info->bindingCount);
+          takeover_info = *info;
+          takeover_info.pBindings = takeover_bindings.data();
+        }
+        std::uint32_t added = 0u;
+        for (auto& b : takeover_bindings) {
+          if ((b.binding == kLeafTextureBinding || b.binding == kLeafMaterialBinding)
+              && (b.stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) == 0u) {
+            b.stageFlags |= VK_SHADER_STAGE_COMPUTE_BIT;
+            ++added;
+          }
+        }
+        create_info = &takeover_info;
+        leaf_layout = true;
+        if (g_leaf_set_layouts_seen.load(std::memory_order_relaxed) < 4u) {
+          Log(std::format("leaves: the game's bindless set layout ({} bindings, flags 0x{:X}, {} dynamic descriptors, "
+                          "{} textures, {} material buffers): compute stage added to {} of textures b12 / materials b34",
+                          info->bindingCount, static_cast<std::uint32_t>(info->flags), leaf_dynamic,
+                          leaf_texture_count, leaf_material_count, added));
+        }
+      }
+    } catch (...) {
+      create_info = info;
+      leaf_layout = false;
+    }
+  }
+  const VkResult result = next(device, create_info, allocator, layout);
   if (result != VK_SUCCESS || info == nullptr || layout == nullptr || *layout == VK_NULL_HANDLE) return result;
+  if (leaf_layout) {
+    try {
+      const std::unique_lock lock(g_leaf_layouts_mutex);
+      g_leaf_set_layouts[Opaque(*layout)] = leaf_dynamic;
+      g_leaf_layout_counts[Opaque(*layout)] =
+          (static_cast<std::uint64_t>(leaf_texture_count) << 32u) | leaf_material_count;
+    } catch (...) {
+    }
+    g_leaf_set_layouts_seen.fetch_add(1u, std::memory_order_relaxed);
+  }
   try {
     std::vector<DynamicBinding> dynamic;
     for (std::uint32_t i = 0u; i < info->bindingCount && info->pBindings != nullptr; ++i) {
@@ -494,7 +644,10 @@ VKAPI_ATTR VkResult VKAPI_CALL HookCreateBuffer(
   if (info == nullptr || buffer == nullptr) return next(device, info, allocator, buffer);
   constexpr VkBufferUsageFlags kWanted =
       VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
-  const bool candidate = (info->usage & (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT)) != 0u
+  // See-through leaves (Dec 8 2026): vertex buffers too (the reflection trace reads the leaves' UVs by address).
+  const VkBufferUsageFlags kinds = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
+                                   | (LeavesWanted() ? VK_BUFFER_USAGE_VERTEX_BUFFER_BIT : 0u);
+  const bool candidate = (info->usage & kinds) != 0u
                          && (info->flags & (VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_PROTECTED_BIT)) == 0u;
   VkResult result;
   bool addressable = false;
@@ -609,7 +762,7 @@ std::atomic<std::uint64_t> g_buffers_destroyed{0u};  // since the last log line
 // was tracked -> the colour memory, the ghost table and the sky and distance map start again (once per 10 s
 // at most). The floor was 3,000 until the Kamski test (Dec 1): after a fresh game start the main menu has
 // only ~800 game buffers, so the first load never reached it and the menu's colour memory and sky map
-// carried into the mission (author: "reflections bugged when loading from main menu into that first
+// carried into the mission (the author: "reflections bugged when loading from main menu into that first
 // scene"). Gameplay streaming stays under ~30 % of what is tracked, so the share keeps it apart.
 std::atomic<std::uint64_t> g_buffers_destroyed_total{0u};
 std::atomic<std::uint64_t> g_load_next_check_ms{0u};
@@ -1172,6 +1325,7 @@ constexpr std::uint8_t kMaskPlacedStatic = 0x40u;
 std::atomic<std::uint32_t> g_state_alpha_test = 0u;   // world pipelines that discard (log)
 std::atomic<std::uint64_t> g_alpha_instances = 0u;    // placed instances without the opaque bit (log, summed)
 std::atomic<std::uint64_t> g_alpha_fills = 0u;
+std::atomic<std::uint64_t> g_see_through_instances = 0u;  // placed see-through instances, out of the shadow rays (log)
 
 [[nodiscard]] bool SeeThrough(std::uint8_t state) {
   return (state & kStateBlend) != 0u || ((state & kStateNoDepthWrite) != 0u && (state & kStateDepthEqual) == 0u);
@@ -1183,7 +1337,20 @@ struct PipelineInfo {
   std::uint32_t position_offset = 0u;  // offset of the position inside one vertex
   std::uint32_t vs_hash = 0u;          // CRC-32 of the vertex shader (RenoDX's dump name)
   std::uint8_t state = 0u;             // StateFlags
+  // See-through leaves (Dec 8 2026): the pixel shader's cut-out test as read from its SPIR-V (leaf_bits 0: none, or
+  // not understood) and where its UV comes from (the vertex input the vertex shader passes through).
+  std::uint32_t leaf_bits = 0u;   // kLeaf* bits below
+  float leaf_cut = 0.f;           // the game discards where the channel is below this (constant factors folded in)
+  std::uint32_t uv_offset = 0u;   // bytes from a vertex's start to the UV components the test reads
+  std::uint32_t uv_stride = 0u;   // the vertex stride of that binding (0: from the vertex buffer bind)
+  std::uint32_t uv_binding = 0u;  // its vertex buffer binding
 };
+
+// PipelineInfo::leaf_bits (also the shader's table word, detroit_rt_reflect.glsli LeafPasses): bit 0 valid, bits 1-2
+// the channel, bit 3 v negated, bits 4-7 the UV format (1 32-bit float, 2 16-bit float, 3 16-bit unorm, 4 16-bit
+// snorm), bits 8-15 the texture index's offset in S_MATERIAL (4-byte words).
+constexpr std::uint32_t kLeafValid = 1u;
+constexpr std::uint32_t kLeafVNegated = 8u;
 
 std::shared_mutex g_pipe_mutex;
 std::unordered_map<std::uint64_t, PipelineInfo> g_pipes;
@@ -1273,6 +1440,399 @@ std::atomic<std::uint32_t> g_state_see_through = 0u;
   return info;
 }
 
+// ---- See-through leaves (Dec 8 2026): the game's cut-out test, read from SPIR-V ----------------------------
+// The game's alpha-tested pixel shaders (355 in the Dec 5 dump) mostly do
+//   if (texture(g_rb2DTextures[g_rbMaterials_Buffer[material].g_rbMaterials[0].sN], interp_uv0).w < 0.5) discard;
+// with N 0-3, the channel .w / .x / .y, sometimes times a constant, the UV sometimes .zw or * vec2(1, -1), thresholds
+// 0.08-0.9. ParseLeafTest finds that chain from a discard back to the texture read; anything else is not understood
+// (the object stays opaque to the reflection rays, as before).
+struct SpirvIndex {
+  const std::uint32_t* words = nullptr;
+  std::size_t count = 0u;
+  std::unordered_map<std::uint32_t, std::size_t> defs;  // result id -> instruction start (the ops below only)
+  std::unordered_map<std::uint32_t, std::string> names;
+  std::unordered_map<std::uint32_t, std::uint32_t> locations;
+  std::unordered_map<std::uint64_t, std::uint32_t> member_offsets;
+  std::vector<std::uint32_t> kill_labels;  // the blocks that discard
+  std::vector<std::size_t> branches;       // OpBranchConditional
+  std::vector<std::size_t> stores;         // OpStore
+
+  [[nodiscard]] std::uint32_t Op(std::size_t at) const { return words[at] & 0xFFFFu; }
+  [[nodiscard]] std::uint32_t Length(std::size_t at) const { return words[at] >> 16u; }
+  [[nodiscard]] std::uint32_t Arg(std::size_t at, std::uint32_t k) const {
+    return k + 1u < Length(at) ? words[at + 1u + k] : 0u;
+  }
+  [[nodiscard]] std::size_t Def(std::uint32_t id) const {
+    const auto found = defs.find(id);
+    return found != defs.end() ? found->second : SIZE_MAX;
+  }
+  [[nodiscard]] std::uint32_t DefOp(std::uint32_t id) const {
+    const std::size_t at = Def(id);
+    return at != SIZE_MAX ? Op(at) : 0u;
+  }
+  // A 32-bit float constant's value.
+  [[nodiscard]] bool FloatConstant(std::uint32_t id, float* value) const {
+    const std::size_t at = Def(id);
+    if (at == SIZE_MAX || Op(at) != 43u || Length(at) != 4u) return false;
+    const std::size_t type = Def(Arg(at, 0u));
+    if (type == SIZE_MAX || Op(type) != 22u || Arg(type, 1u) != 32u) return false;
+    const std::uint32_t bits = Arg(at, 2u);
+    std::memcpy(value, &bits, 4u);
+    return std::isfinite(*value);
+  }
+  [[nodiscard]] bool IntConstant(std::uint32_t id, std::uint32_t* value) const {
+    const std::size_t at = Def(id);
+    if (at == SIZE_MAX || Op(at) != 43u || Length(at) != 4u) return false;
+    const std::size_t type = Def(Arg(at, 0u));
+    if (type == SIZE_MAX || Op(type) != 21u) return false;
+    *value = Arg(at, 2u);
+    return true;
+  }
+  // Components of a vector type (1 for scalars, 0 unknown).
+  [[nodiscard]] std::uint32_t Components(std::uint32_t type_id) const {
+    const std::size_t at = Def(type_id);
+    if (at == SIZE_MAX) return 0u;
+    if (Op(at) == 23u) return Arg(at, 2u);
+    return (Op(at) == 22u || Op(at) == 21u) ? 1u : 0u;
+  }
+  // An OpVariable's storage class (UINT32_MAX: not a variable).
+  [[nodiscard]] std::uint32_t Storage(std::uint32_t id) const {
+    const std::size_t at = Def(id);
+    return at != SIZE_MAX && Op(at) == 59u ? Arg(at, 2u) : UINT32_MAX;
+  }
+  [[nodiscard]] bool Named(std::uint32_t id, std::string_view name) const {
+    const auto found = names.find(id);
+    return found != names.end() && found->second == name;
+  }
+};
+
+[[nodiscard]] bool IndexSpirv(const void* code, std::size_t size, SpirvIndex* m) {
+  if (code == nullptr || size < 20u || (size % 4u) != 0u) return false;
+  m->words = static_cast<const std::uint32_t*>(code);
+  m->count = size / 4u;
+  if (m->words[0] != 0x07230203u) return false;
+  std::uint32_t label = 0u;
+  for (std::size_t i = 5u; i < m->count;) {
+    const std::uint32_t op = m->words[i] & 0xFFFFu;
+    const std::uint32_t length = m->words[i] >> 16u;
+    if (length == 0u || i + length > m->count) return false;
+    const std::uint32_t* args = m->words + i + 1u;
+    const std::size_t argc = length - 1u;
+    switch (op) {
+      case 5u:  // OpName
+        if (argc >= 2u) m->names[args[0]] = SpirvString(args + 1, argc - 1u);
+        break;
+      case 71u:  // OpDecorate ... Location
+        if (argc >= 3u && args[1] == 30u) m->locations[args[0]] = args[2];
+        break;
+      case 72u:  // OpMemberDecorate ... Offset
+        if (argc >= 4u && args[2] == 35u) m->member_offsets[(static_cast<std::uint64_t>(args[0]) << 32u) | args[1]] = args[3];
+        break;
+      case 21u:   // OpTypeInt
+      case 22u:   // OpTypeFloat
+      case 23u:   // OpTypeVector
+      case 30u:   // OpTypeStruct
+      case 32u:   // OpTypePointer
+        if (argc >= 1u) m->defs[args[0]] = i;
+        break;
+      case 248u:  // OpLabel
+        if (argc >= 1u) label = args[0];
+        break;
+      case 252u:   // OpKill
+      case 4416u:  // OpTerminateInvocation
+      case 5380u:  // OpDemoteToHelperInvocation
+        if (label != 0u) m->kill_labels.push_back(label);
+        break;
+      case 250u:  // OpBranchConditional
+        m->branches.push_back(i);
+        break;
+      case 62u:  // OpStore
+        m->stores.push_back(i);
+        break;
+      case 43u:   // OpConstant
+      case 44u:   // OpConstantComposite
+      case 59u:   // OpVariable
+      case 61u:   // OpLoad
+      case 65u:   // OpAccessChain
+      case 66u:   // OpInBoundsAccessChain
+      case 79u:   // OpVectorShuffle
+      case 81u:   // OpCompositeExtract
+      case 83u:   // OpCopyObject
+      case 87u:   // OpImageSampleImplicitLod
+      case 88u:   // OpImageSampleExplicitLod
+      case 124u:  // OpBitcast
+      case 133u:  // OpFMul
+      case 142u:  // OpVectorTimesScalar
+      case 184u: case 185u: case 186u: case 187u:  // OpF{Ord,Unord}{LessThan,GreaterThan}
+      case 188u: case 189u: case 190u: case 191u:  // ... Equal
+        if (argc >= 2u) m->defs[args[1]] = i;
+        break;
+      default:
+        break;
+    }
+    i += length;
+  }
+  return true;
+}
+
+struct LeafTest {
+  bool ok = false;
+  std::uint32_t location = 0u;   // the pixel shader's UV input location
+  std::uint32_t component = 0u;  // first UV component read (0, or 2 for .zw)
+  bool v_negated = false;        // uv * vec2(1, -1)
+  std::uint32_t channel = 3u;
+  float cut = 0.5f;
+  std::uint32_t member_offset = 0u;  // the texture index's byte offset in S_MATERIAL
+};
+
+// Pass-throughs that do not change a value.
+[[nodiscard]] std::uint32_t SkipCopies(const SpirvIndex& m, std::uint32_t id) {
+  for (int guard = 0; guard < 8; ++guard) {
+    const std::size_t at = m.Def(id);
+    if (at == SIZE_MAX || (m.Op(at) != 83u && m.Op(at) != 124u)) return id;
+    id = m.Arg(at, 2u);
+  }
+  return id;
+}
+
+// The texture index: g_rbMaterials_Buffer[material].g_rbMaterials[0].sN -> sN's byte offset in S_MATERIAL.
+[[nodiscard]] bool LeafTextureIndex(const SpirvIndex& m, std::uint32_t id, std::uint32_t* member_offset) {
+  id = SkipCopies(m, id);
+  const std::size_t at = m.Def(id);
+  if (at == SIZE_MAX) return false;
+  std::uint32_t struct_id = 0u;
+  std::uint32_t member = 0u;
+  std::size_t chain = SIZE_MAX;
+  if (m.Op(at) == 81u && m.Length(at) == 5u) {  // OpCompositeExtract(OpLoad(chain to S_MATERIAL), member)
+    const std::size_t load = m.Def(m.Arg(at, 2u));
+    if (load == SIZE_MAX || m.Op(load) != 61u) return false;
+    struct_id = m.Arg(load, 0u);
+    member = m.Arg(at, 3u);
+    chain = m.Def(m.Arg(load, 2u));
+    if (chain == SIZE_MAX || (m.Op(chain) != 65u && m.Op(chain) != 66u) || m.Length(chain) != 7u) return false;
+  } else if (m.Op(at) == 61u) {  // OpLoad(chain to the member)
+    chain = m.Def(m.Arg(at, 2u));
+    if (chain == SIZE_MAX || (m.Op(chain) != 65u && m.Op(chain) != 66u) || m.Length(chain) != 8u) return false;
+    if (!m.IntConstant(m.Arg(chain, 6u), &member)) return false;
+    for (const auto& [name_id, name] : m.names) {
+      if (name == "S_MATERIAL" && m.DefOp(name_id) == 30u) struct_id = name_id;
+    }
+  } else {
+    return false;
+  }
+  if (!m.Named(m.Arg(chain, 2u), "g_rbMaterials_Buffer") || struct_id == 0u) return false;
+  const auto offset = m.member_offsets.find((static_cast<std::uint64_t>(struct_id) << 32u) | member);
+  if (offset == m.member_offsets.end() || (offset->second % 4u) != 0u || offset->second / 4u > 255u) return false;
+  *member_offset = offset->second;
+  return true;
+}
+
+// The UV: an input (location, first component), optionally .zw and / or * vec2(1, -1).
+[[nodiscard]] bool LeafUv(const SpirvIndex& m, std::uint32_t id, LeafTest* t) {
+  for (int guard = 0; guard < 6; ++guard) {
+    id = SkipCopies(m, id);
+    const std::size_t at = m.Def(id);
+    if (at == SIZE_MAX) return false;
+    switch (m.Op(at)) {
+      case 61u: {  // OpLoad of an Input variable
+        const std::uint32_t var = m.Arg(at, 2u);
+        if (m.Storage(var) != 1u) return false;
+        const auto location = m.locations.find(var);
+        if (location == m.locations.end()) return false;
+        t->location = location->second;
+        return true;
+      }
+      case 79u: {  // OpVectorShuffle(v, v, a, a + 1)
+        if (m.Length(at) != 7u) return false;
+        const std::uint32_t v1 = m.Arg(at, 2u);
+        const std::uint32_t a = m.Arg(at, 4u);
+        const std::uint32_t b = m.Arg(at, 5u);
+        const std::size_t v1_def = m.Def(v1);
+        if (v1_def == SIZE_MAX || m.Op(v1_def) != 61u) return false;
+        const std::uint32_t size1 = m.Components(m.Arg(v1_def, 0u));
+        if (size1 == 0u || b != a + 1u || b >= size1 || t->component != 0u) return false;
+        t->component = a;
+        id = v1;
+        break;
+      }
+      case 133u: {  // OpFMul(uv, vec2(1, +-1))
+        std::uint32_t other = m.Arg(at, 3u);
+        std::uint32_t value = m.Arg(at, 2u);
+        if (m.DefOp(value) == 44u) std::swap(value, other);
+        const std::size_t constant = m.Def(other);
+        if (constant == SIZE_MAX || m.Op(constant) != 44u || m.Length(constant) != 5u) return false;
+        float x = 0.f, y = 0.f;
+        if (!m.FloatConstant(m.Arg(constant, 2u), &x) || !m.FloatConstant(m.Arg(constant, 3u), &y)) return false;
+        if (x != 1.f || (y != 1.f && y != -1.f)) return false;
+        if (y < 0.f) t->v_negated = !t->v_negated;
+        id = value;
+        break;
+      }
+      default:
+        return false;
+    }
+  }
+  return false;
+}
+
+// One discard's condition: "channel of one texture read (times constants) below a constant".
+[[nodiscard]] bool LeafCondition(const SpirvIndex& m, std::size_t compare, bool discard_when_true, LeafTest* t) {
+  const std::uint32_t op = m.Op(compare);
+  const bool less = op >= 184u && op <= 189u && op != 186u && op != 187u;  // 184, 185, 188, 189: a < b
+  const bool greater = op == 186u || op == 187u || op == 190u || op == 191u;  // a > b
+  if (!less && !greater) return false;
+  const std::uint32_t a = m.Arg(compare, 2u);
+  const std::uint32_t b = m.Arg(compare, 3u);
+  // Discarded where x is below c: true branch of x < c or c > x; false branch of x > c / x >= c or c < x.
+  const bool x_first = discard_when_true ? less : greater;
+  std::uint32_t x = x_first ? a : b;
+  float cut = 0.f;
+  if (!m.FloatConstant(x_first ? b : a, &cut)) return false;
+  for (int guard = 0; guard < 6; ++guard) {
+    x = SkipCopies(m, x);
+    const std::size_t at = m.Def(x);
+    if (at == SIZE_MAX) return false;
+    if (m.Op(at) == 133u) {  // times a constant: fold it into the threshold
+      float k = 0.f;
+      std::uint32_t value = m.Arg(at, 2u);
+      if (!m.FloatConstant(m.Arg(at, 3u), &k)) {
+        if (!m.FloatConstant(value, &k)) return false;
+        value = m.Arg(at, 3u);
+      }
+      if (!(k > 1.0e-6f)) return false;
+      cut /= k;
+      x = value;
+      continue;
+    }
+    if (m.Op(at) != 81u || m.Length(at) != 5u) return false;  // OpCompositeExtract(sample, channel)
+    const std::uint32_t channel = m.Arg(at, 3u);
+    const std::size_t sample = m.Def(m.Arg(at, 2u));
+    if (channel > 3u || sample == SIZE_MAX || (m.Op(sample) != 87u && m.Op(sample) != 88u)) return false;
+    // The image: OpLoad(OpAccessChain(g_rb2DTextures, index)).
+    const std::size_t image = m.Def(m.Arg(sample, 2u));
+    if (image == SIZE_MAX || m.Op(image) != 61u) return false;
+    const std::size_t chain = m.Def(m.Arg(image, 2u));
+    if (chain == SIZE_MAX || (m.Op(chain) != 65u && m.Op(chain) != 66u) || m.Length(chain) != 5u) return false;
+    if (!m.Named(m.Arg(chain, 2u), "g_rb2DTextures")) return false;
+    LeafTest found;
+    found.channel = channel;
+    found.cut = cut;
+    if (!LeafTextureIndex(m, m.Arg(chain, 3u), &found.member_offset)) return false;
+    if (!LeafUv(m, m.Arg(sample, 3u), &found)) return false;
+    if (!(found.cut > 0.f && found.cut <= 1.f)) return false;
+    found.ok = true;
+    *t = found;
+    return true;
+  }
+  return false;
+}
+
+// The first discard that is a texture cut-out (others, such as the LOD fades' dither, are ignored).
+[[nodiscard]] LeafTest ParseLeafTest(const void* code, std::size_t size) {
+  LeafTest t;
+  SpirvIndex m;
+  if (!IndexSpirv(code, size, &m)) return t;
+  for (const std::uint32_t label : m.kill_labels) {
+    for (const std::size_t branch : m.branches) {
+      const std::uint32_t when_true = m.Arg(branch, 1u);
+      const std::uint32_t when_false = m.Arg(branch, 2u);
+      if (when_true != label && when_false != label) continue;
+      const std::size_t compare = m.Def(SkipCopies(m, m.Arg(branch, 0u)));
+      if (compare == SIZE_MAX) continue;
+      if (LeafCondition(m, compare, when_true == label, &t)) return t;
+    }
+  }
+  return t;
+}
+
+// The vertex shader's input that feeds its output at `location` unchanged (UINT32_MAX: none, or changed).
+[[nodiscard]] std::uint32_t PassThroughInput(const void* code, std::size_t size, std::uint32_t location) {
+  SpirvIndex m;
+  if (!IndexSpirv(code, size, &m)) return UINT32_MAX;
+  std::uint32_t found = UINT32_MAX;
+  for (const std::size_t store : m.stores) {
+    const std::uint32_t target = m.Arg(store, 0u);
+    if (m.Storage(target) != 3u) continue;  // Output
+    const auto out_location = m.locations.find(target);
+    if (out_location == m.locations.end() || out_location->second != location) continue;
+    std::uint32_t value = SkipCopies(m, m.Arg(store, 1u));
+    std::size_t at = m.Def(value);
+    if (at != SIZE_MAX && m.Op(at) == 79u && m.Length(at) >= 5u) {  // an identity shuffle (.xy, .xyzw)
+      bool identity = true;
+      for (std::uint32_t k = 4u; k + 1u < m.Length(at); ++k) identity = identity && m.Arg(at, k) == k - 4u;
+      if (!identity) return UINT32_MAX;
+      at = m.Def(m.Arg(at, 2u));
+    }
+    if (at == SIZE_MAX || m.Op(at) != 61u || m.Storage(m.Arg(at, 2u)) != 1u) return UINT32_MAX;
+    const auto in_location = m.locations.find(m.Arg(at, 2u));
+    if (in_location == m.locations.end()) return UINT32_MAX;
+    if (found != UINT32_MAX && found != in_location->second) return UINT32_MAX;  // stored twice, differently
+    found = in_location->second;
+  }
+  return found;
+}
+
+// The UV format code (kLeaf bits 4-7) and bytes per component of a vertex input format (0: not readable).
+[[nodiscard]] std::pair<std::uint32_t, std::uint32_t> LeafUvFormat(reshade::api::format value,
+                                                                   std::uint32_t* components) {
+  using reshade::api::format;
+  switch (value) {
+    case format::r32g32_float: *components = 2u; return {1u, 4u};
+    case format::r32g32b32_float: *components = 3u; return {1u, 4u};
+    case format::r32g32b32a32_float: *components = 4u; return {1u, 4u};
+    case format::r16g16_float: *components = 2u; return {2u, 2u};
+    case format::r16g16b16a16_float: *components = 4u; return {2u, 2u};
+    case format::r16g16_unorm: *components = 2u; return {3u, 2u};
+    case format::r16g16b16a16_unorm: *components = 4u; return {3u, 2u};
+    case format::r16g16_snorm: *components = 2u; return {4u, 2u};
+    case format::r16g16b16a16_snorm: *components = 4u; return {4u, 2u};
+    default: *components = 0u; return {0u, 0u};
+  }
+}
+
+// Pipelines with a discard and the outcome of reading their cut-out test (the "leaves:" log line).
+std::atomic<std::uint32_t> g_leaf_pipes_alpha{0u};
+std::atomic<std::uint32_t> g_leaf_pipes_ok{0u};
+std::atomic<std::uint32_t> g_leaf_pipes_no_test{0u};      // the pixel shader's discard is not a texture cut-out
+std::atomic<std::uint32_t> g_leaf_pipes_no_pass{0u};      // the vertex shader changes the UV
+std::atomic<std::uint32_t> g_leaf_pipes_no_element{0u};   // no vertex input / an unreadable format
+// Draws of such pipelines (Dec 8 2026 second build): with leaf data, or why not.
+std::atomic<std::uint64_t> g_leaf_rec_ok{0u};
+std::atomic<std::uint64_t> g_leaf_rec_no_set{0u};     // set 1 not one of the game's bindless layouts
+std::atomic<std::uint64_t> g_leaf_rec_no_vb{0u};      // no vertex buffer bound at the UV's binding
+std::atomic<std::uint64_t> g_leaf_rec_no_stride{0u};  // no stride (neither the pipeline's nor the bind's)
+
+// Fills info's leaf fields from the pixel shader's test and the pipeline's vertex input.
+void ApplyLeafTest(PipelineInfo* info, const LeafTest& test, const void* vs_code, std::size_t vs_size,
+                   const reshade::api::input_element* elements, std::uint32_t element_count) {
+  g_leaf_pipes_alpha.fetch_add(1u, std::memory_order_relaxed);
+  if (!test.ok) {
+    g_leaf_pipes_no_test.fetch_add(1u, std::memory_order_relaxed);
+    return;
+  }
+  const std::uint32_t input = PassThroughInput(vs_code, vs_size, test.location);
+  if (input == UINT32_MAX) {
+    g_leaf_pipes_no_pass.fetch_add(1u, std::memory_order_relaxed);
+    return;
+  }
+  for (std::uint32_t i = 0u; i < element_count && elements != nullptr; ++i) {
+    const auto& e = elements[i];
+    if (e.location != input) continue;
+    std::uint32_t components = 0u;
+    const auto [code, bytes] = LeafUvFormat(e.format, &components);
+    if (code == 0u || test.component + 2u > components) break;
+    info->uv_offset = e.offset + test.component * bytes;
+    info->uv_stride = e.stride;
+    info->uv_binding = e.buffer_binding;
+    info->leaf_cut = test.cut;
+    info->leaf_bits = kLeafValid | (test.channel << 1u) | (test.v_negated ? kLeafVNegated : 0u) | (code << 4u)
+                      | ((test.member_offset / 4u) << 8u);
+    g_leaf_pipes_ok.fetch_add(1u, std::memory_order_relaxed);
+    return;
+  }
+  g_leaf_pipes_no_element.fetch_add(1u, std::memory_order_relaxed);
+}
+
 // ---- Per-thread recording state ---------------------------------------------------------------
 struct CbRecords;
 
@@ -1292,6 +1852,13 @@ struct ThreadState {
   std::uint64_t index_buffer = 0u;
   std::uint64_t index_offset = 0u;
   std::uint32_t index_size = 0u;
+  // See-through leaves (Dec 8 2026): the bound vertex buffers (bindings 0-7) and whether set 1 is the game's bindless
+  // set with the compute stage (its pipeline layout's set 1 is g_leaf_set_layout).
+  std::array<std::uint64_t, 8> vertex_buffers = {};
+  std::array<std::uint64_t, 8> vertex_offsets = {};
+  std::array<std::uint32_t, 8> vertex_strides = {};
+  bool set1_leaf = false;
+  std::uint64_t set1_layout = 0u;  // that layout (see-through leaves)
   std::uint64_t depth_key = 0u;
   std::uint64_t viewport_key = 0u;  // viewport 0's size (secondaries never see the render pass)
   // RtPoc=4: caches for one command buffer's recording (cleared with the state).
@@ -1413,6 +1980,13 @@ struct DrawRecord {
   bool character_shader = false;  // one of kCharacterShaders
   bool entry_changed = false;     // RtPoc=4: its per-draw entry changed between the draw and the submit
   std::uint64_t frame = 0u;       // RtPoc=4: the frame (presents so far) it was submitted in
+  // See-through leaves (Dec 8 2026): the draw's UV stream and its pixel shader's cut-out test (leaf_bits 0: none).
+  std::uint64_t uv_buffer = 0u;
+  std::uint64_t uv_offset_bytes = 0u;  // the UV of index 0 (the draw's vertexOffset included)
+  std::uint32_t uv_stride = 0u;
+  std::uint32_t leaf_bits = 0u;        // PipelineInfo::leaf_bits
+  float leaf_cut = 0.f;
+  std::uint64_t set1_layout = 0u;      // set1's layout (one of g_leaf_set_layouts)
 };
 
 std::atomic<std::uint64_t> g_taa_key = 0u;
@@ -1790,6 +2364,27 @@ void AddRecord(std::uint64_t device, ThreadState& s, const Indices& ix, const En
   record.depth_key = s.depth_key != 0u ? s.depth_key : s.viewport_key;
   record.cloth = (s.pipe.flags & kCloth) != 0u;
   record.vs_hash = s.pipe.vs_hash;
+  if ((s.pipe.leaf_bits & kLeafValid) != 0u) {
+    const std::size_t b = std::min<std::size_t>(s.pipe.uv_binding, s.vertex_buffers.size() - 1u);
+    const std::uint32_t stride = s.pipe.uv_stride != 0u ? s.pipe.uv_stride : s.vertex_strides[b];
+    const std::int64_t uv_start = static_cast<std::int64_t>(s.vertex_offsets[b])
+                                  + static_cast<std::int64_t>(vertex_offset) * stride + s.pipe.uv_offset;
+    if (!s.set1_leaf) {
+      g_leaf_rec_no_set.fetch_add(1u, std::memory_order_relaxed);
+    } else if (s.pipe.uv_binding >= s.vertex_buffers.size() || s.vertex_buffers[b] == 0u) {
+      g_leaf_rec_no_vb.fetch_add(1u, std::memory_order_relaxed);
+    } else if (stride == 0u || uv_start < 0) {
+      g_leaf_rec_no_stride.fetch_add(1u, std::memory_order_relaxed);
+    } else {
+      record.uv_buffer = s.vertex_buffers[b];
+      record.uv_offset_bytes = static_cast<std::uint64_t>(uv_start);
+      record.uv_stride = stride;
+      record.leaf_bits = s.pipe.leaf_bits;
+      record.leaf_cut = s.pipe.leaf_cut;
+      record.set1_layout = s.set1_layout;
+      g_leaf_rec_ok.fetch_add(1u, std::memory_order_relaxed);
+    }
+  }
   // Cubemap probe: once per 5-s sample, the main view's camera (records are main-view draws).
   if (s.set2 != 0u && s.pass_known && g_probe_want_view.load(std::memory_order_relaxed) && ReflectionsWanted()) {
     std::array<float, 16> camera = {};
@@ -2949,6 +3544,7 @@ struct DeviceObjects {
 };
 
 DeviceObjects g_objects;
+PFN_vkGetDeviceProcAddr g_get_device_proc_addr = nullptr;  // set in OnDeviceCreated (Dec 7 2026)
 
 [[nodiscard]] bool CreatePipeline(VkDevice device, const std::vector<std::uint32_t>& words,
                                   VkPipelineLayout layout, VkPipeline* pipeline) {
@@ -2965,8 +3561,10 @@ DeviceObjects g_objects;
   info.stage.module = module;
   info.stage.pName = "main";
   info.layout = layout;
-  const VkResult result = g_vk.create_compute_pipelines(device, VK_NULL_HANDLE, 1u, &info, nullptr, pipeline);
+  const VkResult result =
+      g_vk.create_compute_pipelines(device, pipeline_disk_cache::Get(device, g_get_device_proc_addr), 1u, &info, nullptr, pipeline);
   g_vk.destroy_shader_module(device, module, nullptr);
+  if (result == VK_SUCCESS) pipeline_disk_cache::NoteCreated(words.data(), words.size() * 4u);
   return result == VK_SUCCESS;
 }
 
@@ -4105,7 +4703,11 @@ constexpr std::uint64_t kGhostSpotBytes = 2u * 16384u * 4u + 2u * 32768u * 8u;
 constexpr std::uint64_t kGhostBoxOffset = kGhostRadiusOffset + kGhostRadiusBytes + kGhostBudgetBytes + kGhostSpotBytes;
 constexpr std::uint64_t kGhostBoxBytes = static_cast<std::uint64_t>(kGhostIds) * 16u;
 static_assert(kGhostBoxOffset % 16u == 0u);
-constexpr std::uint64_t kGhostStateBytes = kGhostBoxOffset + kGhostBoxBytes;
+// ... then (Dec 8 2026) per mesh id the last fill that appended it as a ghost (ghost_used_fill), copied to the readback
+// buffer at each SSR pass for EvictLeastUsed; never cleared with the table.
+constexpr std::uint64_t kGhostUsedOffset = kGhostBoxOffset + kGhostBoxBytes;
+constexpr std::uint64_t kGhostUsedBytes = static_cast<std::uint64_t>(kGhostIds) * 4u;
+constexpr std::uint64_t kGhostStateBytes = kGhostUsedOffset + kGhostUsedBytes;
 constexpr std::uint64_t kSceneFrameBytes = 176u;  // RtSceneFrame (160 until the ghost budget)
 // A dropped mesh is destroyed this many fills after it was marked dead in the alive table: every
 // frame that could have placed it as a ghost has finished by then (each fill waits for its slot's
@@ -4242,6 +4844,29 @@ void PoolDestroy(VkDevice device, BlockPool& pool) {
   return chunk.buffer.address + chunk.base + block.offset;
 }
 
+// See-through leaves (Dec 8 2026): a placed draw's table entry (detroit_rt_reflect.glsli LeafPasses): x/y the UV of
+// index 0, z/w the mesh's 32-bit index copy; then the material index, the UV stride, PipelineInfo::leaf_bits and the
+// threshold's bits. False (entry left 0, the instance opaque) without a cut-out test or an addressable UV buffer.
+std::mutex g_leaf_set_mutex;
+std::uint64_t g_leaf_set = 0u;     // the game's bindless set of the last fill with leaf entries (g_leaf_set_mutex)
+std::uint64_t g_leaf_layout = 0u;  // ... its layout
+std::atomic<std::uint64_t> g_leaf_other_set{0u};  // leaf draws left opaque: another set than the fill's (log)
+std::atomic<std::uint64_t> g_leaf_instances{0u};   // placed instances with an entry (log)
+std::atomic<std::uint64_t> g_leaf_pool_draws{0u};    // Dec 8 2026: this fill's leaf draws in the pool (log)
+std::atomic<std::uint64_t> g_leaf_pool_sets{0u};     // ... the different sets they use (log)
+std::atomic<std::uint64_t> g_leaf_chosen_draws{0u};  // ... of them with the chosen set (log)
+std::atomic<std::uint64_t> g_leaf_tries{0u};         // leaf draws that reached placement (new or dropped copy) (log)
+std::atomic<std::uint64_t> g_leaf_no_index_copy{0u}; // ... with no index copy of their mesh (log)
+std::atomic<std::uint64_t> g_leaf_no_uv{0u};         // ... with no UV buffer or stride (log)
+std::atomic<std::uint64_t> g_leaf_guarded{0u};       // ... left opaque by the bounds (Dec 8 2026) (log)
+std::uint64_t g_leaf_frame = 0u;  // the newest frame with leaf draws in this fill (under g_scene_mutex; Dec 8 2026)
+std::atomic<std::uint64_t> g_leaf_unaddressable{0u};  // ... left opaque: the UV buffer has no address (log)
+std::atomic<std::uint64_t> g_leaf_fills{0u};
+std::atomic<std::uint64_t> g_leaf_set_changes{0u};  // the set differed from the last fill's (log)
+
+[[nodiscard]] bool LeafEntry(VkDevice device, const DrawRecord& r, VkDeviceAddress index_copy,
+                             std::array<std::uint32_t, 12>* entry);
+
 struct SceneBlas {
   VkAccelerationStructureKHR handle = VK_NULL_HANDLE;
   VkDeviceAddress address = 0u;
@@ -4269,6 +4894,12 @@ struct SceneBlas {
   // The draw it was made from (Dec 4 2026 night, the AO ray probe's names for remembered copies).
   std::uint32_t vs_hash = 0u;
   std::uint8_t state = 0u;  // StateFlags
+  // Remembered copies cast RT sun shadows (Dec 7 2026): placed without alpha testing at least once, and never with it.
+  // Dec 8 2026: counts instead (saturating), solid when placed without alpha testing at least 4 times as often as with it:
+  // Detroit fades trees between levels of detail with a dithered (alpha-tested) draw, so a trunk seen fading once was
+  // never solid again and cast no shadow once off screen (the author: tree shadows popped in and out as the camera turned).
+  std::uint16_t seen_opaque = 0u;
+  std::uint16_t seen_alpha = 0u;
 };
 
 // Index ranges drawn from skinning-output buffers: "moving" once their vertex offsets change from
@@ -4343,6 +4974,9 @@ constexpr std::uint32_t kFrameTileStride = 15u;    // kRtFrameTileStride (8 unti
 constexpr std::uint32_t kFramePyramidWord = 324u;  // kRtFramePyramidWord: the colour pyramid's smallest level x 4096
 constexpr std::uint32_t kFrameRegionWords = kFrameStatsWords + 8u;  // + the ghost table's 8 counters
 constexpr std::uint64_t kReadbackFrameOffset = 64u;                 // bytes: after the 16 memory / ghost words
+// ... then per slot its frame region, then (Dec 8 2026) the ghost table's ghost_used_fill (kGhostIds words).
+constexpr std::uint64_t kReadbackGhostUsedOffset =
+    kReadbackFrameOffset + static_cast<std::uint64_t>(kSceneSlots) * kFrameRegionWords * 4u;
 constexpr std::uint32_t kPopTiles = 16u;                            // 4 x 4 screen tiles
 constexpr double kPopShare = 0.12;  // a tile's reflection differs this much from both neighbours
 
@@ -4377,6 +5011,8 @@ struct PendingInstance {
   std::uint32_t dyn_id = 0u;  // any moving mesh's id (with or without an object matrix; Dec 4 2026 night); 0 otherwise
   std::uint32_t record = UINT32_MAX;  // its draw in g_pool (the AO ray probe, test builds)
   std::uint32_t mesh = 0u;            // its mesh id (sc.blas)
+  // See-through leaves (Dec 8 2026): its table entry (detroit_rt_reflect.glsli LeafPasses; all 0: opaque).
+  std::array<std::uint32_t, 12> leaf = {};
 };
 
 // An unused instance slot: structure reference 0 makes it inactive (left out of the build).
@@ -4520,6 +5156,7 @@ struct SceneStats {
   std::uint64_t dynamic_stale = 0u;    // moving meshes placed without a refit or rebuild this fill
   std::uint64_t evictions = 0u;
   std::uint64_t evict_batch_max = 0u;  // the most meshes dropped in one fill
+  std::uint64_t evicted_ghost_meshes = 0u;  // ... of them used by a remembered object in the last 64 fills (Dec 8 2026)
   // Ghost scenery, per fill (the count is the GPU's from a frame or two before): min / max ghosts,
   // and fills where placed + ghost objects fell by more than a quarter (from 200 or more).
   std::uint32_t ghost_min = 0u;
@@ -4630,6 +5267,11 @@ struct Scene {
   std::uint64_t fills = 0u;
   VkDeviceAddress fallback_reference = 0u;  // a built structure, for inactive instances
   std::uint32_t boost_fills = 0u;  // fills left with a bigger build budget (after a reset)
+  // Slow frames (Dec 7 2026, bug watch: 10-15 s of 0.2-1.5 s frames in cutscenes with many cuts in new areas, while
+  // the boost built up to 546 meshes per 5 s): the boosted budget only while frames are not already slow.
+  std::uint64_t last_fill_ms = 0u;
+  bool slow_frame = false;
+  std::uint32_t boost_held = 0u;  // fills whose boost was held back by a slow frame (for the log)
   std::uint64_t tlas_scratch_size = 0u;
   SceneStats stats;
   std::uint64_t last_log_ms = 0u;
@@ -4764,7 +5406,7 @@ std::atomic<bool> g_ghost_reset{false};
 // largest real move / turn at those frames.
 std::atomic<std::uint32_t> g_game_resets_used{0u};
 std::atomic<std::uint32_t> g_game_resets_late{0u};   // restarted when the jump was confirmed later (Dec 4 night)
-// Camera switches (Dec 4 2026 night, author: after a Ctrl switch "the reflections are incorrect for a second before
+// Camera switches (Dec 4 2026 night, the author: after a Ctrl switch "the reflections are incorrect for a second before
 // fixing"; the log showed hundreds of new meshes per switch, 50 built per fill): a held camera jump (NoteCameraJumpHeld)
 // gives the next fills the bigger build budget a scene reset gets (5x for 12 fills), so the new view's meshes are in
 // the scene within a few frames. Test builds' dgi-refl-test.txt "cutboost=0" turns it off.
@@ -4772,6 +5414,8 @@ std::atomic<bool> g_cut_boost_request{false};
 std::atomic<bool> g_cut_boost_live{true};
 std::atomic<std::uint32_t> g_cut_boosts{0u};  // for the log
 constexpr std::uint32_t kCutBoostFills = 12u;
+// A fill this long after the previous one is a slow frame: no boosted build budget for it (Dec 7 2026).
+constexpr std::uint64_t kSlowFillGapMs = 60u;
 std::atomic<bool> g_late_cut_reset_live{true};       // "cutlate=" (test builds), on by default
 std::atomic<std::uint32_t> g_game_resets_ignored{0u};
 std::atomic<std::uint32_t> g_game_resets_unknown{0u};
@@ -4793,7 +5437,7 @@ std::atomic<float> g_camera_off_turn_last{0.f};
 // frame's camera is still the old one. RTAO traces nothing with it (WriteAoParams).
 std::atomic<bool> g_camera_held_last{false};
 
-// ---- Test-build diagnostics (Dec 4 2026, author: "for the next test, can you make sure we have detailed logging to
+// ---- Test-build diagnostics (Dec 4 2026, the author: "for the next test, can you make sure we have detailed logging to
 // catch as much issues as we can"; rt_poc.hpp NoteStateChange / NoteSwitchEvent). Nothing runs outside the test
 // builds. Lock order: g_diag_mutex is taken last (never held while taking g_scene_mutex or another lock).
 struct DiagStateTrack {
@@ -5809,7 +6453,7 @@ void AoProbeOnPresentLocked() {
                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
                               | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                           false, &sc.memory_stats, "colour memory counters")
-      || !CreateGpuBuffer(device, kReadbackFrameOffset + static_cast<std::uint64_t>(kSceneSlots) * kFrameRegionWords * 4u,
+      || !CreateGpuBuffer(device, kReadbackGhostUsedOffset + kGhostUsedBytes,
                           VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, &sc.memory_stats_readback,
                           "colour memory counters (readback)")
       || !CreateGpuBuffer(device, kGhostStateBytes,
@@ -5852,7 +6496,8 @@ void AoProbeOnPresentLocked() {
                            VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
                                | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                            true, &slot.instances, "scene instances", true)
-          || !CreateGpuBuffer(device, 16u + static_cast<VkDeviceSize>(kInstanceCapacity) * 16u,
+          // See-through leaves (Dec 8 2026): 32 more bytes per instance after the job entries (LeafEntry).
+          || !CreateGpuBuffer(device, 16u + static_cast<VkDeviceSize>(kInstanceCapacity) * (LeavesWanted() ? 64u : 16u),
                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, &slot.jobs, "scene jobs", true)
           || !CreateGpuBuffer(device, sizes_info.accelerationStructureSize, as_storage, false, &slot.tlas_storage,
                               "scene top level")
@@ -6074,10 +6719,16 @@ void AoProbeOnPresentLocked() {
 // w = 1 | check << 8, check = (low ^ high address word) & 0xFFFFFF: the ghost append pass skips an entry
 // whose check does not fit its address (a torn read while the CPU rewrites it, e.g. after compaction
 // moved the structure without a new generation).
-[[nodiscard]] std::array<std::uint32_t, 4> AliveEntry(VkDeviceAddress address, std::uint32_t generation) {
+// w bit 1 (Dec 7 2026): the mesh is solid (never alpha-tested), so its remembered copies cast RT sun shadows.
+[[nodiscard]] std::array<std::uint32_t, 4> AliveEntry(VkDeviceAddress address, std::uint32_t generation,
+                                                     bool solid = false) {
   const auto low = static_cast<std::uint32_t>(address & 0xFFFFFFFFull);
   const auto high = static_cast<std::uint32_t>(address >> 32u);
-  return {low, high, generation, 1u | (((low ^ high) & 0xFFFFFFu) << 8u)};
+  return {low, high, generation, 1u | (solid ? 2u : 0u) | (((low ^ high) & 0xFFFFFFu) << 8u)};
+}
+
+[[nodiscard]] bool BlasSolid(const SceneBlas& blas) {
+  return blas.seen_opaque != 0u && blas.seen_opaque >= 4u * static_cast<std::uint32_t>(blas.seen_alpha);
 }
 
 void SetAlive(std::uint32_t id, bool alive) {
@@ -6085,7 +6736,9 @@ void SetAlive(std::uint32_t id, bool alive) {
   if (id == 0u || id >= kGhostIds || sc.alive.mapped == nullptr || sc.blas_gen.size() != kGhostIds) return;
   ++sc.blas_gen[id];
   std::array<std::uint32_t, 4> entry = {0u, 0u, sc.blas_gen[id], 0u};
-  if (alive && id < sc.blas.size() && sc.blas[id].address != 0u) entry = AliveEntry(sc.blas[id].address, sc.blas_gen[id]);
+  if (alive && id < sc.blas.size() && sc.blas[id].address != 0u) {
+    entry = AliveEntry(sc.blas[id].address, sc.blas_gen[id], BlasSolid(sc.blas[id]));
+  }
   std::memcpy(static_cast<std::uint8_t*>(sc.alive.mapped) + static_cast<std::size_t>(id) * 16u, entry.data(), 16u);
 }
 
@@ -6097,7 +6750,7 @@ void SetAliveAddress(std::uint32_t id) {
   auto& sc = g_scene;
   if (id == 0u || id >= kGhostIds || sc.alive.mapped == nullptr || sc.blas_gen.size() != kGhostIds) return;
   if (id >= sc.blas.size() || sc.blas[id].address == 0u || sc.blas[id].dynamic || !sc.blas[id].built) return;
-  const auto entry = AliveEntry(sc.blas[id].address, sc.blas_gen[id]);
+  const auto entry = AliveEntry(sc.blas[id].address, sc.blas_gen[id], BlasSolid(sc.blas[id]));
   std::memcpy(static_cast<std::uint8_t*>(sc.alive.mapped) + static_cast<std::size_t>(id) * 16u, entry.data(), 16u);
 }
 
@@ -6322,6 +6975,14 @@ void EvictLeastUsed(VkDevice device) {
   };
   if (!above(kEvictAbovePercent)) return;
   std::vector<std::pair<std::uint64_t, std::uint32_t>> candidates;
+  const auto* ghost_used =
+      ReflectionGhostsEnabled() && sc.memory_stats_readback.mapped != nullptr
+              && sc.memory_stats_readback.size >= kReadbackGhostUsedOffset + kGhostUsedBytes
+          ? reinterpret_cast<const std::uint32_t*>(static_cast<const std::uint8_t*>(sc.memory_stats_readback.mapped)
+                                                   + kReadbackGhostUsedOffset)
+          : nullptr;
+  const auto fill32 = static_cast<std::uint32_t>(sc.fill_serial & 0xFFFFFFFFull);
+  std::uint64_t ghost_kept_candidates = 0u;
   for (std::uint32_t id = 1u; id < sc.blas.size(); ++id) {
     const auto& blas = sc.blas[id];
     if (!blas.alive || blas.retiring || blas.slot_refs != 0u || blas.last_used + 2u > sc.fill_serial) continue;
@@ -6329,7 +6990,18 @@ void EvictLeastUsed(VkDevice device) {
       const auto& context = sc.builds[blas.build_context];
       if (context.serial == blas.build_serial && g_vk.fence_status(device, context.fence) != VK_SUCCESS) continue;
     }
-    candidates.emplace_back(blas.last_used, id);
+    // Dec 8 2026 (the author: "when I look away from an object or I look down too fast, the remembered scenery ... disappear
+    // too fast"): a mesh a remembered object used as a ghost counts as used then, so meshes nothing uses go first and
+    // remembered scenery in reach (appended) goes last. Before, only placing counted: ghost-only meshes went first.
+    std::uint64_t last = blas.last_used;
+    if (ghost_used != nullptr && id < kGhostIds && ghost_used[id] != 0u) {
+      const std::uint32_t since = fill32 - ghost_used[id];  // fills since its last append (wraps safely)
+      if (since < kGhostLifetimeFills && since <= sc.fill_serial) {
+        last = std::max<std::uint64_t>(last, sc.fill_serial - since);
+        ++ghost_kept_candidates;
+      }
+    }
+    candidates.emplace_back(last, id);
   }
   std::sort(candidates.begin(), candidates.end());
   std::size_t evicted = 0u;
@@ -6340,6 +7012,15 @@ void EvictLeastUsed(VkDevice device) {
   }
   sc.stats.evictions += evicted;
   sc.stats.evict_batch_max = std::max<std::uint64_t>(sc.stats.evict_batch_max, evicted);
+  // How many of the dropped meshes remembered objects had used (log: "evicted while in use as ghosts").
+  for (std::size_t i = 0u; i < evicted && i < candidates.size(); ++i) {
+    const std::uint32_t id = candidates[i].second;
+    if (ghost_used != nullptr && id < kGhostIds && ghost_used[id] != 0u
+        && fill32 - ghost_used[id] < 64u) {
+      ++sc.stats.evicted_ghost_meshes;
+    }
+  }
+  (void)ghost_kept_candidates;
 }
 
 // The geometry of a record as a bottom-level build (the game's own buffers, by device address).
@@ -6353,6 +7034,51 @@ enum RejectReason : int {
   kRejectOther,
   kRejectCount
 };
+
+bool LeafEntry(VkDevice device, const DrawRecord& r, VkDeviceAddress index_copy, std::array<std::uint32_t, 12>* entry) {
+  g_leaf_tries.fetch_add(1u, std::memory_order_relaxed);
+  if ((r.leaf_bits & kLeafValid) == 0u || r.uv_buffer == 0u || r.uv_stride == 0u) {
+    g_leaf_no_uv.fetch_add(1u, std::memory_order_relaxed);
+    return false;
+  }
+  if (index_copy == 0u) {
+    g_leaf_no_index_copy.fetch_add(1u, std::memory_order_relaxed);
+    return false;
+  }
+  const auto uv = GameBufferWithAddress(device, r.uv_buffer);
+  if (!uv.has_value() || !uv->addressable || uv->address == 0u || r.uv_offset_bytes >= uv->size
+      || ((uv->address + r.uv_offset_bytes) % 4u) != 0u || (r.uv_stride % 4u) != 0u) {
+    g_leaf_unaddressable.fetch_add(1u, std::memory_order_relaxed);
+    return false;
+  }
+  const VkDeviceAddress uv_address = uv->address + r.uv_offset_bytes;
+  // Dec 8 2026 (GPU crash at 02:07 with leaves on): every read the trace makes is bounded. The UV buffer's vertices
+  // from this draw's first one (a 4-byte read past a vertex's UV stays inside the stride), the layout's texture and
+  // material counts, and only this frame's draws (an older one's set may already be rewritten).
+  std::uint64_t counts = 0u;
+  {
+    const std::shared_lock lock(g_leaf_layouts_mutex);
+    const auto found = g_leaf_layout_counts.find(r.set1_layout);
+    if (found != g_leaf_layout_counts.end()) counts = found->second;
+  }
+  const std::uint32_t texture_count = static_cast<std::uint32_t>(counts >> 32u);
+  const std::uint32_t material_count = static_cast<std::uint32_t>(counts & 0xFFFFFFFFull);
+  const std::uint64_t uv_vertices = (uv->size - r.uv_offset_bytes) / r.uv_stride;
+  if (r.frame != g_leaf_frame || texture_count == 0u || material_count == 0u || uv_vertices == 0u
+      || r.indices.material() >= material_count) {
+    g_leaf_guarded.fetch_add(1u, std::memory_order_relaxed);
+    return false;
+  }
+  std::uint32_t cut_bits = 0u;
+  std::memcpy(&cut_bits, &r.leaf_cut, 4u);
+  *entry = {static_cast<std::uint32_t>(uv_address), static_cast<std::uint32_t>(uv_address >> 32u),
+            static_cast<std::uint32_t>(index_copy), static_cast<std::uint32_t>(index_copy >> 32u),
+            r.indices.material(), r.uv_stride, r.leaf_bits, cut_bits,
+            static_cast<std::uint32_t>(std::min<std::uint64_t>(uv_vertices, 0xFFFFFFFFull)), texture_count,
+            material_count, 0u};
+  g_leaf_instances.fetch_add(1u, std::memory_order_relaxed);
+  return true;
+}
 
 [[nodiscard]] bool MakeBlasJob(VkDevice device, const DrawRecord& r, bool dynamic, BlasJob* job,
                                int* reason = nullptr) {
@@ -7026,6 +7752,12 @@ void NoteAoRayProbeFill(std::uint32_t fill, std::vector<AoRayProbeInstance>&& in
   // everything is in use).
   if (sc.blas.size() > 1u && sc.blas[0].built && sc.no_room_fills > 240u) ResetScene(device, queue);
   ++sc.fill_serial;
+  {
+    const std::uint64_t fill_now = NowMs();
+    sc.slow_frame = sc.last_fill_ms != 0u && fill_now > sc.last_fill_ms && fill_now - sc.last_fill_ms > kSlowFillGapMs;
+    sc.last_fill_ms = fill_now;
+    if (sc.slow_frame && sc.boost_fills != 0u) ++sc.boost_held;
+  }
   if (g_cut_boost_request.exchange(false, std::memory_order_acq_rel) && g_cut_boost_live.load(std::memory_order_relaxed)) {
     sc.boost_fills = std::max(sc.boost_fills, kCutBoostFills);
     g_cut_boosts.fetch_add(1u, std::memory_order_relaxed);
@@ -7359,7 +8091,7 @@ void NoteAoRayProbeFill(std::uint32_t fill, std::vector<AoRayProbeInstance>&& in
   };
   auto& equal_places = sc.fill_static_places;  // the main pass's places (depth test EQUAL)
   equal_places.clear();
-  // RT sun shadows, leaves (Dec 2 ~3:25 pm; author: "blocky tree shadow"): index ranges drawn with an alpha test
+  // RT sun shadows, leaves (Dec 2 ~3:25 pm; the author: "blocky tree shadow"): index ranges drawn with an alpha test
   // (a discarding pixel shader) without depth test EQUAL, i.e. the depth prepass of leaves, fences and hair. The main
   // pass draws the same triangles again with EQUAL and a shader that does not discard (the prepass already cut the
   // holes), and that copy is the one placed (below, or the only one for meshes without an object matrix): it was
@@ -7375,6 +8107,52 @@ void NoteAoRayProbeFill(std::uint32_t fill, std::vector<AoRayProbeInstance>&& in
     if ((r.state & kStateAlphaTest) != 0u && (r.state & kStateDepthEqual) == 0u) alpha_ranges.insert(range_of(r));
   }
   std::uint64_t alpha_from_prepass = 0u;
+  std::uint64_t see_through_placed = 0u;  // glass and other see-through draws (Dec 8 2026; log)
+  // See-through leaves: the game's bindless set of the draws with an entry, and its layout. The last fill's stays while
+  // draws use it (the trace's pipeline is made per layout; switching every fill would remake it every frame).
+  std::uint64_t leaf_set = 0u;
+  std::uint64_t leaf_layout = 0u;
+  std::unordered_map<std::uint64_t, const DrawRecord*> leaf_by_place;  // place -> the prepass's leaf draw (below)
+  // Dec 8 2026 (play test: "the game's set changed" on 1199 of 1200 fills, 0 leaf instances): the game binds a new
+  // set every frame, so a set kept from the last fill never matched. Each fill now takes the set most of its own leaf
+  // draws were recorded with.
+  if (LeavesWanted()) {
+    std::unordered_map<std::uint64_t, std::pair<std::uint32_t, std::uint64_t>> leaf_sets;  // set -> draws, layout
+    g_leaf_frame = 0u;
+    for (const auto& r : g_pool) {
+      if (r.leaf_bits != 0u && r.set1 != 0u && r.depth_key == main_key && r.frame + 1u >= g_frame_serial) {
+        g_leaf_frame = std::max(g_leaf_frame, r.frame);
+      }
+    }
+    for (const auto& r : g_pool) {
+      if (r.leaf_bits == 0u || r.set1 == 0u || r.depth_key != main_key || !r.has_transform) continue;
+      if (r.frame != g_leaf_frame || (r.matrix_buffer != 0u && frame_key(r) != chosen)) continue;
+      // Dec 8 2026 (counters: 195 leaf draws per fill in the pool, 0 reached placement): the leaf draw with the cut-out
+      // test is the depth prepass, which is dropped for the main pass's depth-equal copy (no discard, no leaf bits).
+      // The kept copy takes the prepass's leaf data by their shared place.
+      if (r.matrix_buffer != 0u) leaf_by_place.try_emplace(pass_key(r), &r);
+      auto& entry = leaf_sets[r.set1];
+      ++entry.first;
+      entry.second = r.set1_layout;
+    }
+    std::uint32_t most = 0u;
+    std::uint64_t all = 0u;
+    for (const auto& [set, entry] : leaf_sets) all += entry.first;
+    g_leaf_pool_draws.fetch_add(all, std::memory_order_relaxed);
+    g_leaf_pool_sets.fetch_add(leaf_sets.size(), std::memory_order_relaxed);
+    for (const auto& [set, entry] : leaf_sets) {
+      if (entry.first > most && entry.second != 0u) {
+        most = entry.first;
+        leaf_set = set;
+        leaf_layout = entry.second;
+      }
+    }
+    g_leaf_chosen_draws.fetch_add(most, std::memory_order_relaxed);
+  }
+  bool leaf_matched = false;              // ... a draw of this fill used it
+  std::uint64_t leaf_other_set = 0u;      // ... leaf draws left opaque: recorded with another set
+  std::uint64_t leaf_next_set = 0u;       // ... the first other set seen (taken next fill if none used this one)
+  std::uint64_t leaf_next_layout = 0u;
   if (drop_copies) {
     ++g_pass_copies.fills;
     for (const auto& r : g_pool) {
@@ -7436,7 +8214,8 @@ void NoteAoRayProbeFill(std::uint32_t fill, std::vector<AoRayProbeInstance>&& in
     if (found != sc.meshes.end()) {
       id = found->second;
     } else {
-      if (!can_build || to_build.size() >= (sc.boost_fills != 0u ? kMaxBuildsPerFill * 5u : kMaxBuildsPerFill)) {
+      if (!can_build
+          || to_build.size() >= ((sc.boost_fills != 0u && !sc.slow_frame) ? kMaxBuildsPerFill * 5u : kMaxBuildsPerFill)) {
         ++sc.stats.fill_skipped_budget;
         continue;
       }
@@ -7550,6 +8329,20 @@ void NoteAoRayProbeFill(std::uint32_t fill, std::vector<AoRayProbeInstance>&& in
       if ((r.state & kStateAlphaTest) != 0u && kept->second < pending.size()) {
         pending[kept->second].instance.mask &= static_cast<std::uint8_t>(~(kMaskOpaqueStatic | kMaskOpaqueMoving));
       }
+      // See-through leaves: the dropped copy's cut-out test (the prepass's), with the kept one's index copy (same
+      // index range).
+      if (r.leaf_bits != 0u && kept->second < pending.size() && pending[kept->second].leaf[6] == 0u
+          && (leaf_set == 0u || r.set1 == leaf_set)) {
+        auto& kept_one = pending[kept->second];
+        const auto& kept_blas = sc.blas[kept_one.mesh];
+        if (kept_blas.indices.size != 0u
+            && LeafEntry(device, r, BlockAddress(sc.index_pool, kept_blas.indices), &kept_one.leaf)) {
+          kept_one.instance.flags |= VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR;
+          leaf_set = r.set1;
+          leaf_layout = r.set1_layout;
+          leaf_matched = true;
+        }
+      }
       ++sc.stats.fill_duplicates;
       if (pass_place) ++(blas.dynamic ? g_pass_copies.moving_copies : g_pass_copies.static_copies);
       if (probe_ao_seq != 0u) ++(probe_late ? g_ao_probe.window.late_duplicates : g_ao_probe.window.early_duplicates);
@@ -7591,10 +8384,58 @@ void NoteAoRayProbeFill(std::uint32_t fill, std::vector<AoRayProbeInstance>&& in
       alpha_tested = true;  // the main pass's copy of an alpha-tested prepass draw (see alpha_ranges)
       ++alpha_from_prepass;
     }
-    if (!alpha_tested) instance.mask |= blas.dynamic ? kMaskOpaqueMoving : kMaskOpaqueStatic;
+    // Dec 8 2026 (the author, Plaza glass roof, marks 8 and 9: "the sun goes through the glass" in the game, but with RT
+    // sun shadows on the area under it was dark): see-through draws (blending on, or no depth write outside a depth-
+    // equal main pass: glass, haze, decals) never block the sun and never count toward a mesh being solid.
+    const bool see_through = SeeThrough(r.state);
+    if (see_through) ++see_through_placed;
+    // Remembered copies of solid meshes cast RT sun shadows (Dec 7 2026; the author: "shadows disappear and reappear
+    // depending on the direction the camera is pointing": trees off screen are only remembered copies, mask 0x01, which
+    // the shadow rays (0x10) never hit). The mesh's alive entry says whether it is solid (bit 1).
+    if (!blas.dynamic && id < kGhostIds && !see_through) {
+      const bool was_solid = BlasSolid(blas);
+      if (alpha_tested) {
+        if (blas.seen_alpha < 0xFFFFu) ++blas.seen_alpha;
+      } else {
+        if (blas.seen_opaque < 0xFFFFu) ++blas.seen_opaque;
+      }
+      if (BlasSolid(blas) != was_solid) SetAliveAddress(id);
+    }
+    // Dec 8 2026 (the author: tree branches' shadows still pop a little): a solid mesh drawn dithered while it fades between
+    // levels of detail was left out of the shadow rays for those frames (and its remembered copy too: it was placed),
+    // so its shadow dropped out during every fade. A mesh that is solid by its counts stays solid through a fade.
+    if (!see_through && (!alpha_tested || (!blas.dynamic && id < kGhostIds && BlasSolid(blas)))) {
+      instance.mask |= blas.dynamic ? kMaskOpaqueMoving : kMaskOpaqueStatic;
+    }
     // Facing culling allowed (Dec 5 2026): only RTAO's rays ask for it (back faces skipped in hardware, detroit_ao_rt
     // AoRayFlags); every other ray type hits both sides as before.
     instance.flags = 0u;
+    // See-through leaves (Dec 8 2026): with a table entry the instance is non-opaque; only the reflection trace's
+    // rays (no Opaque flag) see that, every other ray type still forces opaque.
+    std::array<std::uint32_t, 12> leaf = {};
+    // The draw with the leaf data: this one, or the dropped prepass at the same place (Dec 8 2026).
+    const DrawRecord* lr = &r;
+    if (r.leaf_bits == 0u && r.matrix_buffer != 0u && !leaf_by_place.empty()) {
+      const auto pre = leaf_by_place.find(pass_key(r));
+      if (pre != leaf_by_place.end() && pre->second->index_count == r.index_count
+          && pre->second->index_offset_bytes == r.index_offset_bytes) {
+        lr = pre->second;
+      }
+    }
+    // One bindless set per fill (the trace binds one): draws recorded with another set stay opaque (counted).
+    if (lr->leaf_bits != 0u && leaf_set != 0u && lr->set1 != leaf_set) {
+      ++leaf_other_set;
+      if (leaf_next_set == 0u) {
+        leaf_next_set = lr->set1;
+        leaf_next_layout = lr->set1_layout;
+      }
+    } else if (lr->leaf_bits != 0u && blas.indices.size != 0u
+               && LeafEntry(device, *lr, BlockAddress(sc.index_pool, blas.indices), &leaf)) {
+      instance.flags |= VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR;
+      leaf_set = lr->set1;
+      leaf_layout = lr->set1_layout;
+      leaf_matched = true;
+    }
     instance.accelerationStructureReference = blas.address;
     blas.last_used = sc.fill_serial;
     if ((blas.slot_refs & (1u << slot_index)) == 0u) {
@@ -7606,7 +8447,7 @@ void NoteAoRayProbeFill(std::uint32_t fill, std::vector<AoRayProbeInstance>&& in
         (!blas.dynamic && matrix_address != 0u && id < kGhostIds) ? (0x80000000u | (id & 0xFFFFFFu)) : 0u;
     pending.push_back({instance, matrix_address, flags, blas.dynamic && matrix_address != 0u ? id : 0u,
                        blas.dynamic ? id : 0u, static_cast<std::uint32_t>(&r - g_pool.data()),
-                       id});  // written sorted after the loop
+                       id, leaf});  // written sorted after the loop
     ++count;
     // This frame's positions for a moving mesh built earlier: a candidate for a rebuild or a refit
     // (same vertex count; chosen after the loop). Never from a changed entry.
@@ -7630,6 +8471,42 @@ void NoteAoRayProbeFill(std::uint32_t fill, std::vector<AoRayProbeInstance>&& in
     }
   }
   g_alpha_instances.fetch_add(alpha_from_prepass, std::memory_order_relaxed);
+  g_see_through_instances.fetch_add(see_through_placed, std::memory_order_relaxed);
+  (void)leaf_next_layout;
+  if (leaf_matched && leaf_set != 0u && leaf_layout != 0u) {
+    const std::lock_guard lock(g_leaf_set_mutex);
+    if (g_leaf_set != leaf_set) g_leaf_set_changes.fetch_add(1u, std::memory_order_relaxed);
+    g_leaf_set = leaf_set;
+    g_leaf_layout = leaf_layout;
+  }
+  g_leaf_other_set.fetch_add(leaf_other_set, std::memory_order_relaxed);
+  if (LeavesWanted() && (g_leaf_fills.fetch_add(1u, std::memory_order_relaxed) + 1u) % 1200u == 0u) {
+    const double fills = 1200.0;
+    Log(std::format(
+        "leaves: alpha-tested world pipelines {}: cut-out test read {}, not a texture cut-out {}, UV changed in the "
+        "vertex shader {}, no readable UV input {}; bindless layouts seen {}; per fill (last 1200): see-through leaf "
+        "instances {:.1f}, left opaque (UV buffer without address) {:.1f}, (another set) {:.1f}; the game's set changed {} "
+        "times; leaf draws recorded: with data {}, set 1 not a bindless layout {}, no vertex buffer {}, no stride {}; per "
+        "fill: leaf draws in the pool {:.1f} in {:.1f} sets ({:.1f} with the chosen set), reached placement {:.1f}, "
+        "of them no UV {:.1f}, no index copy {:.1f}, outside the bounds (left solid) {:.1f}",
+        g_leaf_pipes_alpha.load(std::memory_order_relaxed), g_leaf_pipes_ok.load(std::memory_order_relaxed),
+        g_leaf_pipes_no_test.load(std::memory_order_relaxed), g_leaf_pipes_no_pass.load(std::memory_order_relaxed),
+        g_leaf_pipes_no_element.load(std::memory_order_relaxed),
+        g_leaf_set_layouts_seen.load(std::memory_order_relaxed),
+        static_cast<double>(g_leaf_instances.exchange(0u, std::memory_order_relaxed)) / fills,
+        static_cast<double>(g_leaf_unaddressable.exchange(0u, std::memory_order_relaxed)) / fills,
+        static_cast<double>(g_leaf_other_set.exchange(0u, std::memory_order_relaxed)) / fills,
+        g_leaf_set_changes.exchange(0u, std::memory_order_relaxed), g_leaf_rec_ok.exchange(0u, std::memory_order_relaxed),
+        g_leaf_rec_no_set.exchange(0u, std::memory_order_relaxed), g_leaf_rec_no_vb.exchange(0u, std::memory_order_relaxed),
+        g_leaf_rec_no_stride.exchange(0u, std::memory_order_relaxed),
+        static_cast<double>(g_leaf_pool_draws.exchange(0u, std::memory_order_relaxed)) / fills,
+        static_cast<double>(g_leaf_pool_sets.exchange(0u, std::memory_order_relaxed)) / fills,
+        static_cast<double>(g_leaf_chosen_draws.exchange(0u, std::memory_order_relaxed)) / fills,
+        static_cast<double>(g_leaf_tries.exchange(0u, std::memory_order_relaxed)) / fills,
+        static_cast<double>(g_leaf_no_uv.exchange(0u, std::memory_order_relaxed)) / fills,
+        static_cast<double>(g_leaf_no_index_copy.exchange(0u, std::memory_order_relaxed)) / fills,
+        static_cast<double>(g_leaf_guarded.exchange(0u, std::memory_order_relaxed)) / fills));
+  }
   g_alpha_fills.fetch_add(1u, std::memory_order_relaxed);
   if (probe_ao_seq != 0u) {
     auto& w = g_ao_probe.window;
@@ -7796,6 +8673,7 @@ void NoteAoRayProbeFill(std::uint32_t fill, std::vector<AoRayProbeInstance>&& in
       if (clear_radius) {
         g_vk.cmd_fill_buffer(cb, sc.ghost_state.buffer, kGhostRadiusOffset, kGhostRadiusBytes, 0u);
         g_vk.cmd_fill_buffer(cb, sc.ghost_state.buffer, kGhostBoxOffset, kGhostBoxBytes, 0u);  // boxes: none yet
+        g_vk.cmd_fill_buffer(cb, sc.ghost_state.buffer, kGhostUsedOffset, kGhostUsedBytes, 0u);  // never a ghost yet
         Barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
       }
@@ -8018,6 +8896,11 @@ void NoteAoRayProbeFill(std::uint32_t fill, std::vector<AoRayProbeInstance>&& in
     slot.movers_fill = sc.fill_serial;
   }
   const std::uint32_t movers_out = ReflectionMoversTest();  // test builds' "movers=" (0: none left out)
+  // See-through leaves: the table after the job entries (instance index = job index; ghosts stay opaque).
+  std::uint8_t* const leaf_table =
+      LeavesWanted() && slot.jobs.size >= 16u + static_cast<VkDeviceSize>(kInstanceCapacity) * 64u
+          ? job_data + 16u + static_cast<std::size_t>(kInstanceCapacity) * 16u
+          : nullptr;
   std::array<std::uint32_t, 5> moving_counts = {};  // [0] all moving instances, [1..4] by kind
   std::uint32_t moving_left_out = 0u;
   for (std::uint32_t i = 0u; i < count; ++i) {
@@ -8040,6 +8923,7 @@ void NoteAoRayProbeFill(std::uint32_t fill, std::vector<AoRayProbeInstance>&& in
       }
     }
     instance_data[i] = pending[i].instance;
+    if (leaf_table != nullptr) std::memcpy(leaf_table + i * 48u, pending[i].leaf.data(), 48u);
     std::memcpy(job_data + 16u + i * 16u, &pending[i].matrix, 8u);
     std::memcpy(job_data + 16u + i * 16u + 8u, &i, 4u);
     std::memcpy(job_data + 16u + i * 16u + 12u, &job_flags, 4u);
@@ -8117,6 +9001,14 @@ void NoteAoRayProbeFill(std::uint32_t fill, std::vector<AoRayProbeInstance>&& in
     }
     // Bit 6 (Dec 4 2026 night): the append pass's wide check (rt_poc.hpp ReflectionGhostWide).
     if ((words[1] & 1u) != 0u && ReflectionGhostWide()) words[1] |= 64u;
+    // Bit 7 (Dec 8 2026): remembered copies cast no RT sun shadow (RtPocShadowGhosts=0; default 1).
+    {
+      static const bool shadow_ghosts = ReadPresetValue("RtPocShadowGhosts", 1.f) >= 0.5f;
+      if (!shadow_ghosts) words[1] |= 128u;
+      // Bit 8 (Dec 8 2026): remembered copies the view reaches are kept for every ray (RtPocGhostsInView=1; default 0).
+      static const bool in_view_ghosts = ReadPresetValue("RtPocGhostsInView", 0.f) >= 0.5f;
+      if (in_view_ghosts) words[1] |= 256u;
+    }
     if ((words[1] & 1u) != 0u && (slot.camera_off_move > 0.f || slot.camera_off_turn > 0.f)) {
       words[1] |= 8u;
       std::memcpy(&words[6], &slot.camera_off_move, 4u);
@@ -8137,7 +9029,24 @@ void NoteAoRayProbeFill(std::uint32_t fill, std::vector<AoRayProbeInstance>&& in
         kInstanceCapacity > count + kGhostCapacityMargin ? kInstanceCapacity - count - kGhostCapacityMargin : 1u;
     if (ghost_budget == 0u || ghost_budget > room) ghost_budget = room;
     g_ghost_budget_effective.store(ghost_budget, std::memory_order_relaxed);
-    const std::array<std::uint32_t, 4> budget_words = {ghost_budget, reach_bits, 0u, 0u};
+    // Words 2-3 (Dec 8 2026): the camera's tan of half the field of view, for the append pass's in-view test.
+    const float tan_x = ssgi_state::g_tan_half_fov_x.load(std::memory_order_relaxed);
+    const float tan_y = ssgi_state::g_tan_half_fov_y.load(std::memory_order_relaxed);
+    std::uint32_t tan_x_bits = 0u, tan_y_bits = 0u;
+    if (tan_x > 0.f && tan_y > 0.f && tan_x < 100.f && tan_y < 100.f) {
+      std::memcpy(&tan_x_bits, &tan_x, 4u);
+      std::memcpy(&tan_y_bits, &tan_y, 4u);
+    }
+    {
+      static std::atomic<std::uint32_t> view_logs{0u};
+      if ((sc.fill_serial % 3000u) == 0u && view_logs.fetch_add(1u, std::memory_order_relaxed) < 20u) {
+        Log(std::format("RT shadows: remembered copies cast sun shadows only wholly outside the view (tan half fov "
+                        "{:.3f} x {:.3f}{}); RtPocShadowGhosts {}",
+                        tan_x, tan_y, tan_x_bits == 0u ? ", not known: all cast" : "",
+                        (words[1] & 128u) != 0u ? "0 (none cast)" : "1"));
+      }
+    }
+    const std::array<std::uint32_t, 4> budget_words = {ghost_budget, reach_bits, tan_x_bits, tan_y_bits};
     auto* frame = static_cast<std::uint8_t*>(slot.frame.mapped);
     if (frame != nullptr) {
       std::memcpy(frame, slot.camera_inv_view.data(), 64u);
@@ -8244,6 +9153,14 @@ void RecordSceneUpdate(VkCommandBuffer cb, std::uint32_t slot_index, VkPipelineL
       g_vk.cmd_copy_buffer(cb, sc.ghost_state.buffer, sc.memory_stats_readback.buffer, 1u, &ghost_region);
       ghost_region.dstOffset = frame_region + kFrameStatsWords * 4u;
       g_vk.cmd_copy_buffer(cb, sc.ghost_state.buffer, sc.memory_stats_readback.buffer, 1u, &ghost_region);
+      // Which meshes the remembered objects use (Dec 8 2026; read by EvictLeastUsed, a frame or two late).
+      if (sc.ghost_radius_cleared) {
+        VkBufferCopy used_region = {};
+        used_region.srcOffset = kGhostUsedOffset;
+        used_region.dstOffset = kReadbackGhostUsedOffset;
+        used_region.size = kGhostUsedBytes;
+        g_vk.cmd_copy_buffer(cb, sc.ghost_state.buffer, sc.memory_stats_readback.buffer, 1u, &used_region);
+      }
     }
     Barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -8327,7 +9244,7 @@ void RecordSceneUpdate(VkCommandBuffer cb, std::uint32_t slot_index, VkPipelineL
 
 
 // Under g_scene_mutex, at present: the RTAO line every 5 s while anything happened.
-// Test builds (Dec 4 2026, author: "detailed logging to catch as much issues as we can"): every 5 s, the support pass,
+// Test builds (Dec 4 2026, the author: "detailed logging to catch as much issues as we can"): every 5 s, the support pass,
 // RT GI's history and images, and how many state changes there were (the "state:" lines say which).
 void LogDiagOverview() {
   if constexpr (renodx::games::detroitbecomehuman::kTestLogs) {
@@ -8549,7 +9466,7 @@ void WriteAoParams(const AoParams& entry) {
     if (report) NoteSwitchEvent("AO: NOT traced (no fresh camera)");
     return;
   }
-  // Camera cuts (Dec 4 2026, author: after a Ctrl camera switch "areas of the room darken for a second before
+  // Camera cuts (Dec 4 2026, the author: after a Ctrl camera switch "areas of the room darken for a second before
   // fixing themselves", and turning RTAO off stopped it). The camera check holds a jump one frame before taking
   // it (ssr_capture.hpp), so at a real cut this frame's camera is still the old one; the next frame's camera is
   // right, but the scene it traces was filled with the held one. Both frames placed this frame's pixels several
@@ -9083,13 +10000,27 @@ void LogSceneStats() {
   } const ghost_stats = {st.ghost_min,      st.ghost_max,        st.ghost_samples,      st.scene_drops,
                          st.evict_batch_max, st.scene_change_max, st.ghost_dups,         st.ghost_claims,
                          st.ghost_dups_max,  st.ghost_claims_max, st.ghost_shift_max_um, st.ghost_shift_fills_1mm};
+  // Dec 8 2026: the meshes remembered objects used in the last 64 fills, as the CPU reads them (0 would mean the
+  // readback of ghost_used_fill does not arrive and the eviction rule has no effect).
+  std::uint32_t ghost_used_recent = 0u;
+  if (sc.memory_stats_readback.mapped != nullptr
+      && sc.memory_stats_readback.size >= kReadbackGhostUsedOffset + kGhostUsedBytes) {
+    const auto* used = reinterpret_cast<const std::uint32_t*>(
+        static_cast<const std::uint8_t*>(sc.memory_stats_readback.mapped) + kReadbackGhostUsedOffset);
+    const auto fill32 = static_cast<std::uint32_t>(sc.fill_serial & 0xFFFFFFFFull);
+    for (std::uint32_t id = 1u; id < kGhostIds; ++id) {
+      if (used[id] != 0u && fill32 - used[id] < 64u) ++ghost_used_recent;
+    }
+  }
   const std::string ghost_review_text =
       std::format("; placed objects that found no ghost cell {}, older entries kept for their object {}, most "
                   "remembered objects skipped in one frame because their mesh was dropped {}; placed objects with a "
                   "flat or zero-size matrix (left out) {}; remembered objects over the instance capacity ({}): {} in "
-                  "{} fills",
+                  "{} fills; meshes dropped from the full store {}, of them used by remembered objects in the last 64 "
+                  "fills {} (Dec 8 2026: those now go last); meshes in use by remembered objects (read back) {}",
                   st.ghost_store_failed, st.ghost_adopted, st.ghost_lost_max, st.ghost_singular, kInstanceCapacity,
-                  st.ghost_over_capacity, st.ghost_over_capacity_fills);
+                  st.ghost_over_capacity, st.ghost_over_capacity_fills, st.evictions, st.evicted_ghost_meshes,
+                  ghost_used_recent);
   // Dec 1 second batch: one line with what each new fix did.
   const auto percent = [](std::uint64_t part, std::uint64_t whole) {
     return whole == 0u ? 0.0 : 100.0 * static_cast<double>(part) / static_cast<double>(whole);
@@ -9266,11 +10197,15 @@ void LogSceneStats() {
                       ReflectionLateCutReset() ? "on" : "off"));
     }
     const std::uint32_t boosts = g_cut_boosts.exchange(0u, std::memory_order_relaxed);
-    if (boosts != 0u || !g_cut_boost_live.load(std::memory_order_relaxed)) {
+    const std::uint32_t boost_held = sc.boost_held;
+    sc.boost_held = 0u;
+    if (boosts != 0u || boost_held != 0u || !g_cut_boost_live.load(std::memory_order_relaxed)) {
       TestLog(std::format("reflections: camera switches (held camera jumps) {}: the next {} fills could build up to {} "
-                          "new meshes each instead of {} (cutboost {})",
+                          "new meshes each instead of {} (cutboost {}); boosted fills held to {} by a slow frame "
+                          "(over {} ms): {}",
                           boosts, kCutBoostFills, kMaxBuildsPerFill * 5u, kMaxBuildsPerFill,
-                          g_cut_boost_live.load(std::memory_order_relaxed) ? "on" : "off"));
+                          g_cut_boost_live.load(std::memory_order_relaxed) ? "on" : "off", kMaxBuildsPerFill,
+                          kSlowFillGapMs, boost_held));
     }
     std::uint32_t kinds[7] = {};
     std::uint32_t checked = 0u;
@@ -9323,10 +10258,16 @@ void OnInitPipeline(reshade::api::device*, reshade::api::pipeline_layout layout,
   try {
     // Output state first (blend and depth-stencil subobjects), then the vertex shader.
     std::uint8_t state = 0u;
+    LeafTest leaf;  // see-through leaves (Dec 8 2026): the pixel shader's cut-out test
+    const reshade::api::input_element* elements = nullptr;
+    std::uint32_t element_count = 0u;
     for (std::uint32_t i = 0u; i < subobject_count; ++i) {
       const auto& sub = subobjects[i];
       if (sub.data == nullptr || sub.count == 0u) continue;
-      if (sub.type == reshade::api::pipeline_subobject_type::blend_state) {
+      if (sub.type == reshade::api::pipeline_subobject_type::input_layout) {
+        elements = static_cast<const reshade::api::input_element*>(sub.data);
+        element_count = sub.count;
+      } else if (sub.type == reshade::api::pipeline_subobject_type::blend_state) {
         const auto& blend = static_cast<const reshade::api::blend_desc*>(sub.data)[0];
         if (blend.blend_enable[0]) state |= kStateBlend;
       } else if (sub.type == reshade::api::pipeline_subobject_type::depth_stencil_state) {
@@ -9336,7 +10277,10 @@ void OnInitPipeline(reshade::api::device*, reshade::api::pipeline_layout layout,
         if (depth.depth_enable && depth.depth_func == reshade::api::compare_op::equal) state |= kStateDepthEqual;
       } else if (sub.type == reshade::api::pipeline_subobject_type::pixel_shader) {
         const auto& ps = static_cast<const reshade::api::shader_desc*>(sub.data)[0];
-        if (SpirvDiscards(ps.code, ps.code_size)) state |= kStateAlphaTest;
+        if (SpirvDiscards(ps.code, ps.code_size)) {
+          state |= kStateAlphaTest;
+          if (LeavesWanted()) leaf = ParseLeafTest(ps.code, ps.code_size);
+        }
       }
     }
     for (std::uint32_t i = 0u; i < subobject_count; ++i) {
@@ -9346,10 +10290,10 @@ void OnInitPipeline(reshade::api::device*, reshade::api::pipeline_layout layout,
       }
       const auto& desc = static_cast<const reshade::api::shader_desc*>(sub.data)[0];
       PipelineInfo info = ParseVertexShader(desc.code, desc.code_size);
+      if ((info.flags & kWorld) == 0u) return;  // Dec 7 2026 (precompile work): hash only the pipelines kept
       if (desc.code != nullptr && desc.code_size != 0u) {
         info.vs_hash = renodx::utils::hash::ComputeCRC32(static_cast<const std::uint8_t*>(desc.code), desc.code_size);
       }
-      if ((info.flags & kWorld) == 0u) return;
       info.state = state;
       if ((state & kStateKnown) == 0u) g_state_unknown.fetch_add(1u, std::memory_order_relaxed);
       if ((state & kStateBlend) != 0u) g_state_blend.fetch_add(1u, std::memory_order_relaxed);
@@ -9365,6 +10309,9 @@ void OnInitPipeline(reshade::api::device*, reshade::api::pipeline_layout layout,
       }
       g_world_pipelines.fetch_add(1u, std::memory_order_relaxed);
       if ((info.flags & kCloth) != 0u) g_cloth_pipelines.fetch_add(1u, std::memory_order_relaxed);
+      if ((state & kStateAlphaTest) != 0u && LeavesWanted()) {
+        ApplyLeafTest(&info, leaf, desc.code, desc.code_size, elements, element_count);
+      }
       const std::unique_lock lock(g_pipe_mutex);
       g_pipes[pipeline.handle] = info;
       return;
@@ -9441,6 +10388,21 @@ void OnBindPipeline(reshade::api::command_list* cmd_list, reshade::api::pipeline
   const std::shared_lock lock(g_pipe_mutex);
   const auto found = g_pipes.find(pipeline.handle);
   s.pipe = found != g_pipes.end() ? found->second : PipelineInfo{};
+}
+
+// See-through leaves (Dec 8 2026; registered with LeavesWanted): the leaves' UV streams.
+void OnBindVertexBuffers(reshade::api::command_list* cmd_list, std::uint32_t first, std::uint32_t count,
+                         const reshade::api::resource* buffers, const std::uint64_t* offsets,
+                         const std::uint32_t* strides) {
+  if (buffers == nullptr) return;
+  auto& s = StateFor(cmd_list->get_native());
+  for (std::uint32_t i = 0u; i < count; ++i) {
+    const std::uint32_t b = first + i;
+    if (b >= s.vertex_buffers.size()) break;
+    s.vertex_buffers[b] = buffers[i].handle;
+    s.vertex_offsets[b] = offsets != nullptr ? offsets[i] : 0u;
+    s.vertex_strides[b] = strides != nullptr ? strides[i] : 0u;
+  }
 }
 
 void OnBindIndexBuffer(reshade::api::command_list* cmd_list, reshade::api::resource buffer, std::uint64_t offset,
@@ -10382,7 +11344,7 @@ void SetReflectionMemoryJitterLive(int mode) {
 // with no trails while walking and turning; pan captures about even with rule 0 (0.31 vs 0.35 % changing pixels one
 // way, 0.70 vs 0.50 % the other, mostly the screen edge). DGI's SSSR keeps AMD's rule (its denoise.w is 0-2).
 // Default 6 since Dec 4 2026 evening: rule 1 flickered on the Hostage aquarium's floor reflection while turning (its
-// history dropped where it failed the distance test); rule 6 keeps it for up to 4 frames. author: "that looks good";
+// history dropped where it failed the distance test); rule 6 keeps it for up to 4 frames. the author: "that looks good";
 // pan captures at the aquarium 0.81 / 0.90 % flickering pixels against rule 1's 1.54 %, brief sparks 3-4 against 7.
 // Rules 4 and 5 (the reflection's own motion) ended the flicker but boiled: that motion is too jumpy to steer by.
 std::atomic<int> g_denoise_rule_live{6};
@@ -10894,6 +11856,86 @@ VkPipelineLayout ReflectionAimPipelineLayout(const ReflectionTraceInfo& info, Vk
   }
 }
 
+bool LeafSetForFrame(LeafBinding* leaf) {
+  if (leaf == nullptr || !LeavesWanted()) return false;
+  std::uint64_t set = 0u, layout = 0u;
+  {
+    const std::lock_guard lock(g_leaf_set_mutex);
+    set = g_leaf_set;
+    layout = g_leaf_layout;
+  }
+  if (layout == 0u || set == 0u) return false;
+  std::uint32_t dynamic = 0u;
+  {
+    const std::shared_lock lock(g_leaf_layouts_mutex);
+    const auto found = g_leaf_set_layouts.find(layout);
+    if (found == g_leaf_set_layouts.end()) return false;
+    dynamic = found->second;
+  }
+  leaf->set = FromOpaque<VkDescriptorSet>(set);
+  leaf->layout = FromOpaque<VkDescriptorSetLayout>(layout);
+  leaf->dynamic_count = dynamic;
+  return true;
+}
+
+// Under g_scene_mutex: the leaf trace layouts (plain and aimed), rebuilt when a set layout changes (old ones may be in
+// flight: kept), and the empty set 3 of the plain one.
+struct LeafLayoutCache {
+  VkPipelineLayout layout = VK_NULL_HANDLE;
+  VkPipelineLayout base = VK_NULL_HANDLE;
+  VkDescriptorSetLayout cube = VK_NULL_HANDLE;
+  VkDescriptorSetLayout game = VK_NULL_HANDLE;
+};
+std::array<LeafLayoutCache, 2> g_leaf_layouts = {};
+VkDescriptorSetLayout g_leaf_empty_set_layout = VK_NULL_HANDLE;
+
+VkPipelineLayout ReflectionLeafPipelineLayout(const ReflectionTraceInfo& info, VkDescriptorSetLayout cube_layout,
+                                              VkDescriptorSetLayout game_layout) {
+  if (!LeavesWanted() || game_layout == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+  const VkPipelineLayout base = ReflectionPipelineLayout(info);
+  if (base == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+  try {
+    const VkDevice device = g_device.load(std::memory_order_acquire);
+    const std::lock_guard lock(g_scene_mutex);
+    auto& sc = g_scene;
+    auto& cache = g_leaf_layouts[cube_layout != VK_NULL_HANDLE ? 1u : 0u];
+    if (cache.layout != VK_NULL_HANDLE && cache.base == base && cache.cube == cube_layout && cache.game == game_layout) {
+      return cache.layout;
+    }
+    if (cube_layout == VK_NULL_HANDLE && g_leaf_empty_set_layout == VK_NULL_HANDLE) {
+      VkDescriptorSetLayoutCreateInfo empty = {};
+      empty.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+      if (g_vk.create_set_layout == nullptr
+          || g_vk.create_set_layout(device, &empty, nullptr, &g_leaf_empty_set_layout) != VK_SUCCESS) {
+        g_leaf_empty_set_layout = VK_NULL_HANDLE;
+        Log("leaves: could not create the empty set layout");
+        return VK_NULL_HANDLE;
+      }
+    }
+    // Sets 0-2 and the push constants exactly as the trace layout's (sets bound with either stay valid for the other).
+    const std::array<VkDescriptorSetLayout, 5> sets = {
+        info.set0_layout, info.set1_layout, sc.set_layout,
+        cube_layout != VK_NULL_HANDLE ? cube_layout : g_leaf_empty_set_layout, game_layout};
+    VkPipelineLayoutCreateInfo layout_info = {};
+    layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    layout_info.setLayoutCount = static_cast<std::uint32_t>(sets.size());
+    layout_info.pSetLayouts = sets.data();
+    layout_info.pushConstantRangeCount = info.push_ranges != nullptr ? info.push_range_count : 0u;
+    layout_info.pPushConstantRanges = info.push_ranges;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    if (g_vk.create_pipeline_layout(device, &layout_info, nullptr, &layout) != VK_SUCCESS) {
+      Log("leaves: could not create the leaf trace's pipeline layout");
+      return VK_NULL_HANDLE;
+    }
+    cache = {layout, base, cube_layout, game_layout};
+    Log(std::format("leaves: see-through leaves trace ready ({}, the game's bindless set layout 0x{:X} as set 4)",
+                    cube_layout != VK_NULL_HANDLE ? "with cubemap aiming" : "plain", Opaque(game_layout)));
+    return layout;
+  } catch (...) {
+    return VK_NULL_HANDLE;
+  }
+}
+
 // RTAO history (Dec 2), under g_scene_mutex at the SSR pass after the scene update: the game's motion vectors of
 // this frame into this slot (detroit_rt_scene_motion), read by the next frame's RTAO history pass. The game's
 // set 0 (its SSR set: constants, BaseMotionVectors) is still bound; sets 0-1 stay valid (same layout).
@@ -10970,6 +12012,7 @@ void OnDeviceCreated(VkInstance instance, VkPhysicalDevice physical_device,
   }
   if (!EnabledAtStartup() || get_device_proc_addr == nullptr) return;
   g_set_loader_data = set_loader_data;
+  g_get_device_proc_addr = get_device_proc_addr;  // for the saved pipeline cache (Dec 7 2026)
   const auto load = [&](const char* name) { return get_device_proc_addr(device, name); };
 #define RT_POC_LOAD(member, type, name) g_vk.member = reinterpret_cast<type>(load(name))
   RT_POC_LOAD(create_buffer, PFN_vkCreateBuffer, "vkCreateBuffer");
@@ -11287,7 +12330,7 @@ std::atomic<int> g_gi_live{-1};  // the F2 set: -1 by RtPocGi, 0 off, 1 on
 
 bool GiAvailable() {
   // Dec 2 pm (RT settings window): made whenever ray tracing runs, so the window can switch RT GI on live.
-  // Dec 3 2026 (author: ray tracing switched off must cost nothing): only when ray tracing starts at all, so a leftover
+  // Dec 3 2026 (the author: ray tracing switched off must cost nothing): only when ray tracing starts at all, so a leftover
   // RtPocGi=1 with the switch off makes no RT GI image or pipeline.
   static const bool on = EnabledAtStartup() && (ReadPresetValue("RtPocGi", 0.f) >= 0.5f || ReflectionsWanted());
   return on;
@@ -11322,7 +12365,7 @@ bool GameNormalsEnabled() {
 
 void SetGameNormalsLive(int mode) { g_game_normals_live.store(std::clamp(mode, -1, 1), std::memory_order_relaxed); }
 
-// RT GI noise (Dec 2, author: "the gi is really noisy"): Hilbert + R2 ray directions and a per-pixel frame count
+// RT GI noise (Dec 2, the author: "the gi is really noisy"): Hilbert + R2 ray directions and a per-pixel frame count
 // history (Microsoft's RTAO temporal supersampling) in place of white-noise rays and SSGI's 3x3-clipped blend.
 std::atomic<int> g_gi_denoise_live{-1};
 
@@ -11347,7 +12390,7 @@ bool GiSvgfEnabled() {
 
 void SetGiSvgfLive(int mode) { g_gi_svgf_live.store(std::clamp(mode, -1, 1), std::memory_order_relaxed); }
 
-// RT GI pre-blur (Dec 3, author: "the GI is very noisy"): NRD's ReBLUR / ReLAX pre-pass in detroit_rt_gi_import.
+// RT GI pre-blur (Dec 3, the author: "the GI is very noisy"): NRD's ReBLUR / ReLAX pre-pass in detroit_rt_gi_import.
 std::atomic<int> g_gi_prefilter_live{-1};
 std::atomic<float> g_gi_prefilter_radius_live{0.f};  // 0 = the ini value
 
@@ -11371,7 +12414,7 @@ void SetGiPrefilterRadius(float radius) {
   g_gi_prefilter_radius_live.store(std::isfinite(radius) ? std::max(radius, 0.f) : 0.f, std::memory_order_relaxed);
 }
 
-// RT GI spike filter (Dec 4, author: "fine grain / speckle", dark rooms): in detroit_rt_gi_import, each RT sample is
+// RT GI spike filter (Dec 4, the author: "fine grain / speckle", dark rooms): in detroit_rt_gi_import, each RT sample is
 // held to its brightest neighbouring sample (RtPocGiSpikes, default 0). Measured Dec 4 (Hostage hallway and elevator,
 // still, history reset every frame, and the author's own view): no less change from frame to frame, and the bounce light
 // ~5 % darker. the author's grain was gone without it (likely the memory tidy-up fix, defrag_alias_fix.hpp), so it stays Off.
@@ -11385,7 +12428,7 @@ bool GiSpikeFilterEnabled() {
 
 void SetGiSpikeFilterLive(int mode) { g_gi_spikes_live.store(std::clamp(mode, -1, 1), std::memory_order_relaxed); }
 
-// RT GI unknown light (Dec 4 2026; author: camera cuts show "Lighting shifts"): a GI pixel without any known colour
+// RT GI unknown light (Dec 4 2026; the author: camera cuts show "Lighting shifts"): a GI pixel without any known colour
 // keeps its history instead of taking black (detroit_rt_gi_import, detroit_ssgi_temporal). Default on;
 // dgi-gi-test.txt "unknown=0|1" (test builds).
 std::atomic<bool> g_gi_keep_unknown_live{true};
@@ -11394,7 +12437,7 @@ bool GiKeepUnknown() { return g_gi_keep_unknown_live.load(std::memory_order_rela
 
 void SetGiKeepUnknownLive(bool on) { g_gi_keep_unknown_live.store(on, std::memory_order_relaxed); }
 
-// RT GI seamless gather (Dec 5 2026; rt_poc.hpp). On by default (author: "i think we perfected it"): RtPocGiGather
+// RT GI seamless gather (Dec 5 2026; rt_poc.hpp). On by default (the author: "i think we perfected it"): RtPocGiGather
 // (1) and its radius RtPocGiGatherRadius (5 RT samples, 0.5-8); test words "gather=0|1" and "radius=R".
 std::atomic<int> g_gi_gather_live{-1};
 bool GiGatherEnabled() {
@@ -11436,7 +12479,7 @@ bool GiHistoryCutNow() {
   return g_gi_cut_counter.fetch_add(1u, std::memory_order_relaxed) % static_cast<std::uint32_t>(every) == 0u;
 }
 
-// Camera switches (Dec 4 2026, author: "darkening is fixed, but reflections seem to bring it back"): the game confirms
+// Camera switches (Dec 4 2026, the author: "darkening is fixed, but reflections seem to bring it back"): the game confirms
 // a camera jump one frame late (ssr_capture.hpp jump_held), so the RT GI traced at the held frame used the old
 // camera's scene against the new view, and the game's own history reset (that same frame) kept it as the first
 // sample. At the confirmed jump (kind 3) the GI history is dropped again, as the RT denoiser's late restart does.
@@ -11465,7 +12508,7 @@ std::uint32_t GiMaxFrames() {
 
 void SetGiMaxFrames(std::uint32_t frames) { g_gi_frames_live.store(frames, std::memory_order_relaxed); }
 
-// RT GI's own composite values (Dec 2 pm, author: RT options independent of the other DGI features): used by the GI
+// RT GI's own composite values (Dec 2 pm, the author: RT options independent of the other DGI features): used by the GI
 // composite while RT GI runs instead of the Global Illumination menu's (SSGI's) values.
 std::atomic<float> g_gi_intensity{1.f};
 std::atomic<float> g_gi_fade_distance{80.f};
@@ -11506,7 +12549,7 @@ void NoteGiTime(double ms) {
 }
 
 bool ShadowsEnabled() {
-  // Dec 3 2026 (author: ray tracing switched off must cost nothing): without a ray-tracing device there is no RT scene
+  // Dec 3 2026 (the author: ray tracing switched off must cost nothing): without a ray-tracing device there is no RT scene
   // to trace, so a leftover RtPocShadows=1 must not run the contact-shadow passes and the sun capture for nothing.
   if (!ReflectionDeviceReady()) return false;
   static const bool on = ReadPresetValue("RtPocShadows", 0.f) >= 0.5f;
@@ -11515,6 +12558,34 @@ bool ShadowsEnabled() {
 }
 
 void SetShadowsLive(int mode) { g_shadow_live.store(std::clamp(mode, -1, 1), std::memory_order_relaxed); }
+
+bool SunTakeoverWanted() {
+  static const bool on = RecordsWanted() && DeviceFeaturesWanted() && ReadPresetValue("RtPocSunTakeover", 0.f) >= 0.5f
+                         && ReadPresetValue("RtPocShadows", 0.f) >= 0.5f;
+  return on;
+}
+
+VkSampler SunTakeoverSampler(VkSampler game) {
+  if (game == VK_NULL_HANDLE || !SunTakeoverWanted()) return VK_NULL_HANDLE;
+  const std::uint64_t ours = g_takeover_sampler.load(std::memory_order_acquire);
+  if (ours == 0u || ours == Opaque(game)) return VK_NULL_HANDLE;
+  {
+    const std::lock_guard lock(g_takeover_mutex);
+    if (!g_compare_samplers.contains(Opaque(game))) return VK_NULL_HANDLE;
+  }
+  if (g_takeover_swaps.fetch_add(1u, std::memory_order_relaxed) == 0u) {
+    Log("sun takeover: on: the game's sun shadow maps now read \"lit\" in its own shaders (first descriptor swapped); "
+        "the RT sun shadows alone shadow the sun until the game restarts");
+  }
+  return FromOpaque<VkSampler>(ours);
+}
+
+bool SunTakeoverActive() { return g_takeover_swaps.load(std::memory_order_relaxed) != 0u; }
+
+bool LeavesWanted() {
+  static const bool on = ReflectionsWanted() && DeviceFeaturesWanted() && ReadPresetValue("RtPocLeaves", 1.f) >= 0.5f;
+  return on;
+}
 
 float ShadowAngleDegrees() {
   static const float degrees = std::clamp(ReadPresetValue("RtPocShadowAngle", 0.53f), 0.f, 10.f);
@@ -11851,6 +12922,20 @@ void LogShadowStats() {
                     w[12] != 0u ? 100.0 * static_cast<double>(w[16]) / static_cast<double>(w[12]) : 0.0,
                     w[13] != 0u ? 100.0 * static_cast<double>(w[17]) / static_cast<double>(w[13]) : 0.0));
   }
+  {
+    // Dec 8 2026 (the author: tree shadows pop in and out as the camera turns, only with RT sun shadows on): what blocked
+    // the sun, per frame, to tell on-screen objects from remembered copies.
+    const double per_frame = static_cast<double>(std::max<std::uint64_t>(frames, 1u));
+    // Shares the alpha counters' fill count (both summed per fill, read here; Dec 8 2026: see-through objects).
+    const std::uint64_t see_through = g_see_through_instances.exchange(0u, std::memory_order_relaxed);
+    TestLog(std::format("RT shadows blockers per frame: static objects {:.0f} (back faces from 0.75 m {:.0f}), moving "
+                        "{:.0f}, remembered copies {:.0f}; pixels on moving objects (own limbs within 35 cm skipped) "
+                        "{:.0f}; see-through objects (glass) left out of the shadow rays {:.1f} per fill",
+                        static_cast<double>(w[18]) / per_frame, static_cast<double>(w[19]) / per_frame,
+                        static_cast<double>(w[20]) / per_frame, static_cast<double>(w[21]) / per_frame,
+                        static_cast<double>(w[22]) / per_frame,
+                        alpha_fills != 0u ? static_cast<double>(see_through) / static_cast<double>(alpha_fills) : 0.0));
+  }
 }
 
 int AoRaysOverride() {
@@ -11906,6 +12991,10 @@ PFN_vkVoidFunction FindDeviceFunction(const char* name) {
   if (std::strcmp(name, "vkCreateDescriptorSetLayout") == 0 && g_vk.create_set_layout != nullptr) {
     return reinterpret_cast<PFN_vkVoidFunction>(&HookCreateDescriptorSetLayout);
   }
+  // The sun takeover test (Dec 8 2026; off by default): the game's depth-compare samplers.
+  if (std::strcmp(name, "vkCreateSampler") == 0 && g_vk.create_sampler != nullptr && SunTakeoverWanted()) {
+    return reinterpret_cast<PFN_vkVoidFunction>(&HookCreateSampler);
+  }
   if (ReflectionsWanted() && g_ray_tracing_ready.load(std::memory_order_acquire)) {
     if (std::strcmp(name, "vkQueueSubmit") == 0 && g_vk.queue_submit != nullptr) {
       return reinterpret_cast<PFN_vkVoidFunction>(&HookQueueSubmit);
@@ -11959,7 +13048,29 @@ void OnGraphicsBind(VkCommandBuffer command_buffer, VkPipelineLayout layout, std
                     const std::uint32_t* dynamic_offsets) {
   if (!RecordsWanted() || sets == nullptr || set_count == 0u) return;
   auto& s = StateFor(Opaque(command_buffer));
-  if (first_set <= kBindlessSet && kBindlessSet - first_set < set_count) s.set1 = Opaque(sets[kBindlessSet - first_set]);
+  if (first_set <= kBindlessSet && kBindlessSet - first_set < set_count) {
+    s.set1 = Opaque(sets[kBindlessSet - first_set]);
+    if (LeavesWanted()) {  // see-through leaves: is it one of the game's bindless layouts (with the compute stage)?
+      s.set1_leaf = false;
+      s.set1_layout = 0u;
+      std::uint64_t set_layout = 0u;
+      {
+        auto& layouts = Layouts();
+        const std::shared_lock lock(layouts.mutex);
+        const auto pipeline = layouts.pipeline_layouts.find(Opaque(layout));
+        if (pipeline != layouts.pipeline_layouts.end() && pipeline->second.size() > kBindlessSet) {
+          set_layout = pipeline->second[kBindlessSet];
+        }
+      }
+      if (set_layout != 0u) {
+        const std::shared_lock lock(g_leaf_layouts_mutex);
+        if (g_leaf_set_layouts.contains(set_layout)) {
+          s.set1_leaf = true;
+          s.set1_layout = set_layout;
+        }
+      }
+    }
+  }
   if (first_set <= kPassSet && kPassSet - first_set < set_count) {
     s.set2 = Opaque(sets[kPassSet - first_set]);
     s.pass_known = false;
@@ -12205,6 +13316,7 @@ void Use() {
   reshade::register_event<reshade::addon_event::destroy_command_list>(OnDestroyCommandList);
   reshade::register_event<reshade::addon_event::bind_pipeline>(OnBindPipeline);
   reshade::register_event<reshade::addon_event::bind_index_buffer>(OnBindIndexBuffer);
+  if (LeavesWanted()) reshade::register_event<reshade::addon_event::bind_vertex_buffers>(OnBindVertexBuffers);
   reshade::register_event<reshade::addon_event::begin_render_pass>(OnBeginRenderPass);
   reshade::register_event<reshade::addon_event::end_render_pass>(OnEndRenderPass);
   reshade::register_event<reshade::addon_event::draw_indexed>(OnDrawIndexed);

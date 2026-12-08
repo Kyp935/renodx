@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: MIT
  *
- * Detroit Jitter Pattern (Dec 3 2026; author: "FSR at ultra perf looks very aliased/shimmery", then "Longer jitter").
+ * Detroit Jitter Pattern (Dec 3 2026; the author: "FSR at ultra perf looks very aliased/shimmery", then "Longer jitter").
  *
  * The game's camera jitter has 8 positions (log "Detroit jitter pattern": period 8 at 1148x480). AMD (FSR 3.1 docs,
  * "Camera jitter": Halton[2,3], "Ultra Performance 3.0x = 72", custom ratio n: ceil(8 * n^2)) and NVIDIA (DLSS

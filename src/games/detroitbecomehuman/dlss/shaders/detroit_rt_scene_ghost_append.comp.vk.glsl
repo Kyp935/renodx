@@ -149,7 +149,7 @@ void main() {
         hi = mid;
       }
     }
-    // Wide check (Dec 4 2026 night; author: "a big shadow going right through it vertically"): RTAO's exaggerated
+    // Wide check (Dec 4 2026 night; the author: "a big shadow going right through it vertically"): RTAO's exaggerated
     // view darkened a strip of wall from the ceiling to the floor, and it went away with the remembered objects off.
     // While walking, the camera a fill places objects with can be a few cm off (stored origins moved up to 20 mm
     // between fills), so a static object stored then sits a few cm from where it is drawn; past the 2 cm check
@@ -294,19 +294,44 @@ void main() {
     atomicAdd(rt_memory_stats[kRtFrameStatsBase + 47u], 1u);
     return;
   }
+  bool outside_view = true;
+  if (rt_frame.tan_half_x > 0.0 && rt_frame.tan_half_y > 0.0) {
+    const vec3 c = view_space[3].xyz;  // forward is -z
+    const float r = max(radius, 0.0) * scale;
+    const float depth = -c.z;
+    outside_view = depth + r < 0.05
+                   || abs(c.x) - r * sqrt(1.0 + rt_frame.tan_half_x * rt_frame.tan_half_x) > rt_frame.tan_half_x * depth
+                   || abs(c.y) - r * sqrt(1.0 + rt_frame.tan_half_y * rt_frame.tan_half_y) > rt_frame.tan_half_y * depth;
+  }
+  // Dec 8 2026 (the author: "in the reflections, I can't see the sky anymore"; log: 0.1 % of first rays reached nothing,
+  // 65 % hit a remembered copy): the same copies as for the shadows (reached by the view but not drawn: hidden,
+  // replaced, out of date) covered the sky. They are left out of every ray now; ghosts_on bit 8 (RtPocGhostsInView=1)
+  // keeps them.
+  if (!outside_view && (rt_frame.ghosts_on & 256u) == 0u) return;
   const uint n = atomicAdd(rt_ghost_state.ghost_count, 1u);
   const uint slot = min(job_count, capacity) + n;
   if (slot >= capacity || slot >= uint(instances.length())) return;
   // In this frame (next frame's 30 % bonus): only when it got a slot (Dec 1 review R7).
   atomicOr(rt_ghost_state.ghost_in_budget[budget_word], budget_bit);
+  // In use as a ghost this fill (Dec 8 2026): the mesh store keeps its mesh over unused ones (EvictLeastUsed).
+  rt_ghost_state.ghost_used_fill[id] = rt_frame.fill;
   // Wide check (frame word 327): appended although a placed object of this mesh, turned the same way, is within
   // 50 cm and past the wide check's reach (or the check is off): a copy further off, or a real neighbour.
   if (near_copy) atomicAdd(rt_memory_stats[kRtFrameStatsBase + 327u], 1u);
   instances[slot].row0 = vec4(view_space[0][0], view_space[1][0], view_space[2][0], view_space[3][0]);
   instances[slot].row1 = vec4(view_space[0][1], view_space[1][1], view_space[2][1], view_space[3][1]);
   instances[slot].row2 = vec4(view_space[0][2], view_space[1][2], view_space[2][2], view_space[3][2]);
-  // Mask 0x01: static; custom index = the mesh id (the trace's object colours, Dec 1).
-  instances[slot].custom_index_and_mask = 0x01000000u | (id & 0xFFFFFFu);
+  // Mask 0x01: static; custom index = the mesh id (the trace's object colours, Dec 1). 0x80 too for a solid mesh (alive
+  // w bit 1, never alpha-tested; Dec 7 2026): the RT sun shadows' rays hit remembered copies of those (off-screen trees,
+  // walls), from 25 cm on.
+  // Dec 8 2026 (the author, new mission, marks at a fence and down a hill: "makes everything look dark", flickering
+  // shadows; log: remembered copies blocked 13-25x more sun than real objects). A remembered copy the view reaches at
+  // all is not drawn although it would be seen: hidden by the game, another level of detail, or out of date. First
+  // try (wholly inside the view only) left 95 % of the blockers; now only copies wholly outside the view (trees
+  // behind the camera) cast sun shadows. ghosts_on bit 7 (RtPocShadowGhosts=0): none do.
+  const bool shadow_caster = (alive.w & 2u) != 0u && outside_view && (rt_frame.ghosts_on & 128u) == 0u;
+  const uint ghost_mask = 0x01u | (shadow_caster ? 0x80u : 0u);
+  instances[slot].custom_index_and_mask = (ghost_mask << 24u) | (id & 0xFFFFFFu);
   instances[slot].sbt_offset_and_flags = 0u;  // facing culling allowed (Dec 5 2026; only RTAO's rays ask for it)
   instances[slot].reference_low = alive.x;
   instances[slot].reference_high = alive.y;

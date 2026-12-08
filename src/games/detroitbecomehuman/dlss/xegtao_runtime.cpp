@@ -17,6 +17,7 @@
 
 #include "cortao_tables.hpp"
 #include "ssgi_state.hpp"
+#include "pipeline_disk_cache.hpp"  // saved cache for our own pipelines (Dec 7 2026)
 #include "embed/detroit_ao_denoise.h"
 #include "embed/detroit_ao_main.h"
 #include "embed/detroit_ao_prefilter.h"
@@ -748,8 +749,9 @@ struct XegtaoRuntime::Impl {
         VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0u, stage, layout,
         VK_NULL_HANDLE, 0};
     const VkResult result = procedures.create_compute_pipelines(
-        device, VK_NULL_HANDLE, 1u, &pipeline_info, nullptr, pipeline);
+        device, pipeline_disk_cache::Get(device, get_device_proc_addr), 1u, &pipeline_info, nullptr, pipeline);
     procedures.destroy_shader_module(device, module, nullptr);
+    if (result == VK_SUCCESS) pipeline_disk_cache::NoteCreated(spirv.data(), spirv.size_bytes());
     return result == VK_SUCCESS ? true : Fail("vkCreateComputePipelines failed for XeGTAO");
   }
 

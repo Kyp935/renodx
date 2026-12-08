@@ -86,7 +86,7 @@ struct FrameOpaque {
 // take, another size, or not Ready()); the pass then works as before.
 [[nodiscard]] bool TakeOpaque(VkCommandBuffer command_buffer, std::uint32_t width, std::uint32_t height,
                               FrameOpaque* out);
-// The glass layer (Dec 5 2026; author: "RT GI is rendering through glass"): a copy of the transparency pass's own
+// The glass layer (Dec 5 2026; the author: "RT GI is rendering through glass"): a copy of the transparency pass's own
 // RGBA16F layer, taken at the end of the last pass that draws into it. Its alpha is how much of what is behind shows
 // through (1 = no glass). The GI composite and the contact pass scale what they add or take by it. Can be taken by
 // both in one frame (the second take records no barrier). False: none this frame, another size, or not Ready().

@@ -19,6 +19,7 @@
 #include "adapter_shaders.hpp"
 #include "contact_dispatch.hpp"
 #include "contact_state.hpp"
+#include "pipeline_disk_cache.hpp"  // saved cache for our own pipelines (Dec 7 2026)
 #include "cortao_tables.hpp"
 #include "ssgi_state.hpp"
 #include "sssr_state.hpp"
@@ -30,6 +31,7 @@
 #include "glass_copy.hpp"    // Shadows Before Glass (Dec 3 2026)
 #include "gpu_crash.hpp"  // GPU crash reporter marks (Dec 5 2026, test build only)
 #include "test_tools.hpp"    // kTestLogs (Dec 3 2026)
+#include "bug_watch.hpp"     // shadow watch (Dec 7 2026, test build only)
 
 namespace renodx::games::detroitbecomehuman::dlss {
 namespace {
@@ -555,12 +557,13 @@ struct AdapterRuntime::Impl {
     };
     result = procedures.create_compute_pipelines(
         device,
-        VK_NULL_HANDLE,
+        pipeline_disk_cache::Get(device, get_device_proc_addr),
         1u,
         &pipeline_info,
         nullptr,
         pipeline);
     procedures.destroy_shader_module(device, shader_module, nullptr);
+    if (result == VK_SUCCESS) pipeline_disk_cache::NoteCreated(spirv.data(), spirv.size_bytes());
     if (result != VK_SUCCESS) {
       if (*pipeline != VK_NULL_HANDLE) {
         procedures.destroy_pipeline(device, *pipeline, nullptr);
@@ -2394,7 +2397,7 @@ struct AdapterRuntime::Impl {
     VkImageView albedo_view = VK_NULL_HANDLE;
     VkImageView lighting_view = VK_NULL_HANDLE;
     VkImageView info_view = VK_NULL_HANDLE;  // the material info (Dec 2 2026 evening, item 5), bound with the split
-    // The game's glass layer (Dec 5 2026; author: "RT GI is rendering through glass"): GI is scaled by its show-through.
+    // The game's glass layer (Dec 5 2026; the author: "RT GI is rendering through glass"): GI is scaled by its show-through.
     VkImageView glass_view = VK_NULL_HANDLE;
     {
       glass_copy::FrameOpaque layer;
@@ -2442,7 +2445,7 @@ struct AdapterRuntime::Impl {
     }
 #endif
     // The composite's values: the Global Illumination (SSGI) menu's, or RT GI's own while it runs (research builds,
-    // Dec 2 pm; author: RT options independent of the other DGI features). RT GI has no AO term and no second
+    // Dec 2 pm; the author: RT options independent of the other DGI features). RT GI has no AO term and no second
     // bounce (its rays already see the game's lit image).
     float composite_intensity = std::max(ssgi::g_intensity.load(std::memory_order_relaxed), 0.f);
     float composite_ao = std::clamp(ssgi::g_ao_strength.load(std::memory_order_relaxed), 0.f, 1.f);
@@ -3207,6 +3210,67 @@ struct AdapterRuntime::Impl {
     return pipeline;
   }
 
+  // Shaders at start (Dec 8 2026; the author: "precompile as much of the mod as possible", then "Now"): the pipelines this
+  // runtime otherwise makes the first time a feature runs are made here, at device creation (the game's loading), so a
+  // shader that changed in an update compiles during loading instead of freezing play (Dec 8 test: the changed RT sun
+  // shadow shader took 691 ms mid-play). With the saved cache each costs well under a millisecond. Only with the saved
+  // pipeline cache on (PipelineCacheFile, default 1).
+  // - Contact Shadows: all three Length presets (kept: the same pipelines the pass would make).
+  // - SSGI CORTAO: the shared prepass and the main pass for every even sample count (kept).
+  // - RT sun shadows: the real layout needs the RT scene's set layout, made later by rt_poc; a copy of that layout with
+  //   the same bindings (rt_poc.cpp EnsureScene, 11 bindings) puts the pipeline in the cache, then everything is
+  //   destroyed. If rt_poc's bindings ever change, the copy just misses the cache (no harm).
+  void PrewarmPipelines() const {
+    if (pipeline_disk_cache::Get(device, get_device_proc_addr) == VK_NULL_HANDLE) return;
+    const auto started = pipeline_disk_cache::NowUs();
+    std::uint32_t made = 0u;
+    if (contact_available) {
+      for (int length = 0; length < contact::kLengthCount; ++length) {
+        if (EnsureContactShadowPipeline(length) != VK_NULL_HANDLE) ++made;
+      }
+    }
+    if (ssgi_available && EnsureSsgiCortaoShared()) {
+      ++made;
+      for (std::uint32_t samples = 2u; samples <= ssgi::kCortaoMaxSamples; samples += 2u) {
+        if (EnsureSsgiCortaoMainPipeline(samples)) ++made;
+      }
+    }
+#ifdef DETROIT_RT_POC
+    if (contact_available && rt_poc::ReflectionDeviceReady()) {
+      std::array<VkDescriptorSetLayoutBinding, 11> bindings = {};
+      for (std::uint32_t i = 0u; i < bindings.size(); ++i) {
+        bindings[i] = {i, i == 0u ? VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u,
+                       VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+      }
+      const VkDescriptorSetLayoutCreateInfo set_info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr,
+                                                        0u, static_cast<std::uint32_t>(bindings.size()),
+                                                        bindings.data()};
+      VkDescriptorSetLayout scene_copy = VK_NULL_HANDLE;
+      VkPipelineLayout layout_copy = VK_NULL_HANDLE;
+      VkPipeline pipeline_copy = VK_NULL_HANDLE;
+      if (procedures.create_descriptor_set_layout(device, &set_info, nullptr, &scene_copy) == VK_SUCCESS) {
+        const std::array<VkDescriptorSetLayout, 2u> layouts = {contact_descriptor_set_layout, scene_copy};
+        const VkPipelineLayoutCreateInfo layout_info = {
+            VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0u, 2u, layouts.data(), 0u, nullptr};
+        if (procedures.create_pipeline_layout(device, &layout_info, nullptr, &layout_copy) == VK_SUCCESS) {
+          if (CreateComputePipeline(adapter_shaders::GetRtSunShadowSpirv(), layout_copy, &pipeline_copy).Succeeded()
+              && pipeline_copy != VK_NULL_HANDLE) {
+            ++made;
+            procedures.destroy_pipeline(device, pipeline_copy, nullptr);
+          }
+          procedures.destroy_pipeline_layout(device, layout_copy, nullptr);
+        }
+        procedures.destroy_descriptor_set_layout(device, scene_copy, nullptr);
+      }
+    }
+#endif
+    if (contact::g_log_hook != nullptr) {
+      const std::string text = std::format("Detroit pipeline cache: made {} pipelines at start in {:.1f} ms", made,
+                                           static_cast<double>(pipeline_disk_cache::NowUs() - started) / 1000.0);
+      contact::g_log_hook(text.c_str());
+    }
+  }
+
   void DestroyContactResources(ContactResources* resources) const {
     if (resources == nullptr) return;
     if (resources->descriptor_pool != VK_NULL_HANDLE) {
@@ -3400,6 +3464,7 @@ struct AdapterRuntime::Impl {
     using contact::Status;
     const auto set_status = [](Status status) {
       contact::g_status.store(static_cast<std::uint32_t>(status), std::memory_order_relaxed);
+      bug_watch::NoteStatus(static_cast<std::uint32_t>(status));  // test build only (Dec 7 2026)
       if (status != Status::kActive && status != Status::kActiveNoSun) {
         if (contact::g_rt_ao_bw_view.load(std::memory_order_relaxed)) {
           const auto index = 1u + std::min<std::uint32_t>(static_cast<std::uint32_t>(status), 6u);
@@ -3410,7 +3475,7 @@ struct AdapterRuntime::Impl {
       }
     };
     const bool bend_wanted = contact::g_enabled.load(std::memory_order_relaxed);
-    // Dec 3 2026 (author: "1 2 and 3"): Lamp Shadows (with the contact shadows), Micro-Shadows and Coloured AO Bounce
+    // Dec 3 2026 (the author: "1 2 and 3"): Lamp Shadows (with the contact shadows), Micro-Shadows and Coloured AO Bounce
     // (Ambient Occlusion menu) run in the apply pass, also with the contact shadows off or without a sun. All Off by
     // default; all need Material Colors (the game's lighting split and material info).
     const bool lamps_wanted = bend_wanted && contact::g_lamps.load(std::memory_order_relaxed);
@@ -3458,9 +3523,14 @@ struct AdapterRuntime::Impl {
       depth_c = frame_camera.projection[10];
     }
     contact::Sun sun = {};
-    if (camera_tick == 0u || now < camera_tick || now - camera_tick > ssgi::kCameraMaxAgeMs
+    // Slow frames (Dec 7 2026, contact_state.hpp CopySun): a capture since the previous pass is this frame's.
+    const auto prev_pass_ms = contact::g_prev_pass_ms.exchange(now, std::memory_order_acq_rel);
+    const bool camera_this_frame = prev_pass_ms != 0u && camera_tick >= prev_pass_ms && now >= camera_tick
+                                   && now - camera_tick <= contact::kSunFrameMaxMs;
+    if (camera_tick == 0u || now < camera_tick
+        || (!camera_this_frame && now - camera_tick > ssgi::kCameraMaxAgeMs)
         || !(tan_x > 0.f) || !(tan_y > 0.f) || !(near_plane > 0.f) || !(depth_c > 0.f)
-        || !std::isfinite(tan_x) || !std::isfinite(tan_y) || !contact::CopySun(&sun, now)) {
+        || !std::isfinite(tan_x) || !std::isfinite(tan_y) || !contact::CopySun(&sun, now, prev_pass_ms)) {
       set_status(Status::kWaitingForCamera);
       return;
     }
@@ -3584,9 +3654,19 @@ struct AdapterRuntime::Impl {
               "Detroit contact check ({} frames): sun from this frame's snapshot {}, the last capture: same camera {}, "
               "an older frame {}, another view {} (the last of this camera reused when known), no frame camera {}; "
               "game shadow map usable {} (dropped: destroyed by the game {}); sun turned over 2 deg {} times (largest "
-              "{:.1f}), one-frame outliers {} (largest {:.1f})",
+              "{:.1f}), one-frame outliers {} (largest {:.1f}); shadow maps kept from an earlier capture of the same "
+              "frame {}, frames that held last frame's shadows for want of the map {}; sun steadied {} frames (world-space "
+              "wobble under 3 deg, largest {:.2f} deg); the sun's zone entry: this frame's {}, kept from up to 250 ms "
+              "ago {}, none {}",
               check.frames, check.states[4], check.states[1], check.states[2], check.states[3], check.states[0],
-              check.map_usable, check.map_destroyed, check.turns, check.turn_max, check.outliers, check.outlier_max);
+              check.map_usable, check.map_destroyed, check.turns, check.turn_max, check.outliers, check.outlier_max,
+              contact::g_maps_kept.exchange(0u, std::memory_order_relaxed),
+              contact::g_map_hold_frames.exchange(0u, std::memory_order_relaxed),
+              contact::g_sun_steadied.exchange(0u, std::memory_order_relaxed),
+              static_cast<float>(contact::g_sun_steadied_max_mdeg.exchange(0u, std::memory_order_relaxed)) / 1000.f,
+              contact::g_light0_fresh.exchange(0u, std::memory_order_relaxed),
+              contact::g_light0_kept.exchange(0u, std::memory_order_relaxed),
+              contact::g_light0_none.exchange(0u, std::memory_order_relaxed));
           contact::g_log_hook(text.c_str());
         }
         const auto keep1 = check.prev1;
@@ -3600,7 +3680,7 @@ struct AdapterRuntime::Impl {
       }
     }
 #ifdef DETROIT_RT_POC
-    // Sun direction check (research builds, Dec 2 ~3:10 pm; author: black, then white flicker with RT sun shadows):
+    // Sun direction check (research builds, Dec 2 ~3:10 pm; the author: black, then white flicker with RT sun shadows):
     // counts the frames whose sun turned from the frame before and the one-frame outliers. Without a frame camera a
     // jump holds this frame (the flicker filter keeps last frame's shadows; normal_info.z negative below).
     // The sun in world space for the check (Dec 5 2026, review Fix 20): through the camera whose view space it is in
@@ -3621,6 +3701,51 @@ struct AdapterRuntime::Impl {
     const bool sun_hold = rt_wanted && sun_on
                           && rt_poc::NoteSunDirection(sun.direction, camera_state,
                                                       sun_basis != nullptr ? sun_world : nullptr);
+    // Steady sun (Dec 7 2026; the author: "do a full review of the sun shadow RT code to improve it, and improve
+    // stability"): the sun does not move between frames, but its direction is read from the game's cascade matrix and
+    // moved through a camera, so it can wobble a little (a camera a frame off, rounding). Small world-space changes
+    // (under kSteadyDegrees) are followed slowly (kSteadyFollow per frame: time of day still moves it); a bigger one
+    // (a new scene) is taken at once. The view-space direction is rebuilt from the steady one with the same camera, so
+    // every shadow ray this frame uses it.
+    if (sun_on && sun_basis != nullptr) {
+      constexpr float kSteadyDegrees = 3.f;
+      constexpr float kSteadyFollow = 0.05f;
+      static float steady[3] = {0.f, 0.f, 0.f};
+      static bool have_steady = false;
+      const float length = std::sqrt(sun_world[0] * sun_world[0] + sun_world[1] * sun_world[1]
+                                     + sun_world[2] * sun_world[2]);
+      if (std::isfinite(length) && length > 1e-6f) {
+        const float world[3] = {sun_world[0] / length, sun_world[1] / length, sun_world[2] / length};
+        const float d = std::clamp(world[0] * steady[0] + world[1] * steady[1] + world[2] * steady[2], -1.f, 1.f);
+        const float degrees = std::acos(d) * 57.2957795f;
+        if (!have_steady || !(degrees < kSteadyDegrees)) {
+          for (int c = 0; c < 3; ++c) steady[c] = world[c];
+          have_steady = true;
+        } else {
+          float mixed[3];
+          for (int c = 0; c < 3; ++c) mixed[c] = steady[c] + (world[c] - steady[c]) * kSteadyFollow;
+          const float m = std::sqrt(mixed[0] * mixed[0] + mixed[1] * mixed[1] + mixed[2] * mixed[2]);
+          if (m > 1e-6f) {
+            for (int c = 0; c < 3; ++c) steady[c] = mixed[c] / m;
+          }
+          contact::g_sun_steadied.fetch_add(1u, std::memory_order_relaxed);
+          const auto milli = static_cast<std::uint32_t>(degrees * 1000.f);
+          auto seen = contact::g_sun_steadied_max_mdeg.load(std::memory_order_relaxed);
+          while (milli > seen
+                 && !contact::g_sun_steadied_max_mdeg.compare_exchange_weak(seen, milli, std::memory_order_relaxed)) {
+          }
+        }
+        // Back into the view space of sun_basis (a rotation: its transpose undoes it).
+        float view[3];
+        for (int k = 0; k < 3; ++k) {
+          view[k] = sun_basis[0 * 4 + k] * steady[0] + sun_basis[1 * 4 + k] * steady[1] + sun_basis[2 * 4 + k] * steady[2];
+        }
+        const float v = std::sqrt(view[0] * view[0] + view[1] * view[1] + view[2] * view[2]);
+        if (std::isfinite(v) && v > 1e-6f) {
+          for (int k = 0; k < 3; ++k) sun.direction[k] = view[k] / v;
+        }
+      }
+    }
 #else
     (void)camera_state;
 #endif
@@ -3667,6 +3792,7 @@ struct AdapterRuntime::Impl {
       // Without a sun this frame was counted already (the no-sun note above; until Dec 4 2026 it was counted a
       // second time here as "without a finished scene"): only the counters are taken.
       if (sun_on) rt_poc::NoteShadowFrame(deltas.data(), true, true, rt_scene_ok);
+      if (sun_on && rt_scene_ok) bug_watch::NoteRtShare(deltas[8], deltas[9]);  // test build only (Dec 7 2026)
     };
 #else
     const auto note_rt_frame = []() {};
@@ -3677,10 +3803,18 @@ struct AdapterRuntime::Impl {
     // no mask is traced. Until the Dec 2 2026 code review the pass stopped here, so RT shadows blinked off (white).
     bool no_scene_hold = false;
     bool bend_run = false;  // Bend's pass traces the sun's mask this frame (Dec 3 2026: named; the extras run without)
-    if (!use_rt) {
-      if (!bend_wanted || !sun_on) {
+    // RT sun shadows wanted but no finished scene this frame, with the flicker filter on (Dec 7 2026, bug watch: with
+    // the contact shadows also on, these frames switched to Bend's pass for 1-3 frames and back, 18 times in 43 min):
+    // hold last frame's RT shadows instead, as with the contact shadows off.
 #ifdef DETROIT_RT_POC
-        no_scene_hold = rt_wanted && sun_on && rt_poc::ShadowFilterEnabled();
+    const bool rt_hold_wanted = rt_wanted && sun_on && rt_poc::ShadowFilterEnabled();
+#else
+    constexpr bool rt_hold_wanted = false;
+#endif
+    if (!use_rt) {
+      if (!bend_wanted || !sun_on || rt_hold_wanted) {
+#ifdef DETROIT_RT_POC
+        no_scene_hold = rt_hold_wanted;
 #endif
         if (!no_scene_hold && !extras_wanted) {
           note_rt_frame();
@@ -3774,6 +3908,16 @@ struct AdapterRuntime::Impl {
     const bool use_static = use_cascades && sun.static_enabled && sun.shadow_views[1] != 0u
                             && readable_layout(sun.shadow_layouts[1]);
     contact::g_shadow_map_used.store(use_cascades, std::memory_order_relaxed);
+    // Dec 7 2026 (the author: RT sun shadows flickered; the Sun Visibility view flickered over the whole screen): a frame
+    // with the sun but without the game's shadow map has no sun share in the apply pass, so all sun darkening vanished
+    // for that frame. With the Flicker Filter on, such a frame now holds last frame's darkening (moved with the motion
+    // vectors), at most kMapHoldFrames in a row (longer: the game really dropped its sun shadows).
+    constexpr std::uint32_t kMapHoldFrames = 6u;
+    static std::uint32_t map_missing_run = 0u;
+    const bool map_missing = sun_on && !use_cascades;
+    map_missing_run = map_missing ? map_missing_run + 1u : 0u;
+    const bool map_hold = map_missing && map_missing_run <= kMapHoldFrames;
+    if (map_hold) contact::g_map_hold_frames.fetch_add(1u, std::memory_order_relaxed);
 #ifdef DETROIT_RT_POC
     {
       // Shadow-map check (Dec 2 pm; the author's park picture: "a big shadow popped in for a second on the ground"):
@@ -3888,8 +4032,35 @@ struct AdapterRuntime::Impl {
     // Item 5 (Dec 2 2026 evening): pixels in scene zones the sun does not light get no sun contact shadow. Needs the
     // material info and the sun's light-array entry (light 0 of this frame's S_PASS set; read on the GPU).
     // (Dec 3 2026 review: and the game has not destroyed one of its light buffers since this sun was read.)
-    const bool sun_zones = info_view != VK_NULL_HANDLE && lighting_view != VK_NULL_HANDLE && sun.light0_known
-                           && sun.light0_buffer != 0u && contact::LightBuffersCurrent(sun);
+    // Dec 8 2026 (the author: the Sun Visibility view flashed every shadow dark green while the camera moved): some frames'
+    // captures miss the sun's entry, so the zone check (and its green tint) came and went. A frame without it keeps the
+    // last one for up to 250 ms, as the light list below does, while the game has destroyed none of its light buffers.
+    std::uint64_t light0_buffer = 0u;
+    std::uint64_t light0_offset = 0u;
+    {
+      static std::uint64_t last_buffer = 0u;
+      static std::uint64_t last_offset = 0u;
+      static std::uint32_t last_generation = 0u;
+      static std::uint64_t last_ms = 0u;
+      const std::uint64_t light0_now = ssgi::NowMs();
+      if (sun.light0_known && sun.light0_buffer != 0u && contact::LightBuffersCurrent(sun)) {
+        light0_buffer = sun.light0_buffer;
+        light0_offset = sun.light0_offset;
+        last_buffer = light0_buffer;
+        last_offset = light0_offset;
+        last_generation = sun.lights_generation;
+        last_ms = light0_now;
+        contact::g_light0_fresh.fetch_add(1u, std::memory_order_relaxed);
+      } else if (last_buffer != 0u && light0_now >= last_ms && light0_now - last_ms <= 250u
+                 && last_generation == contact::g_light_buffers_generation.load(std::memory_order_acquire)) {
+        light0_buffer = last_buffer;
+        light0_offset = last_offset;
+        contact::g_light0_kept.fetch_add(1u, std::memory_order_relaxed);
+      } else {
+        contact::g_light0_none.fetch_add(1u, std::memory_order_relaxed);
+      }
+    }
+    const bool sun_zones = info_view != VK_NULL_HANDLE && lighting_view != VK_NULL_HANDLE && light0_buffer != 0u;
     // Dec 3 2026: the extras. All need the game's lighting split and material info (Material Colors); the bounce also
     // our albedo copy; Lamp Shadows and Micro-Shadows the game's light list of THIS frame's own S_PASS (the matched
     // camera snapshot: its lamp positions are in this frame's view space; without one the sun-only rules are used).
@@ -3934,7 +4105,10 @@ struct AdapterRuntime::Impl {
                              && !prepare_info.history_reset && smooth_now >= contact_history.last_tick_ms
                              && smooth_now - contact_history.last_tick_ms <= sssr::GapLimitMs(ssgi::kHistoryMaxGapMs);
     }
-    const float filter_modes = static_cast<float>((filter ? 1 : 0) + (lamp_smooth ? 2 : 0));
+    // Bit 2 (Dec 7 2026, stability review): RT sun shadows also blend with last frame's darkening (one ray per pixel
+    // per frame leaves noisy edges; the Flicker Filter alone only limits how fast they change).
+    const bool rt_smooth = filter && (use_rt || no_scene_hold);
+    const float filter_modes = static_cast<float>((filter ? 1 : 0) + (lamp_smooth ? 2 : 0) + (rt_smooth ? 4 : 0));
     const bool stats_on = contact_extra_stats != VK_NULL_HANDLE && contact_extra_stats_mapped != nullptr;
     if (extras_wanted) {
       // The extras' 10-second check line: why they ran or not, and what the apply pass counted (1 pixel in 1024).
@@ -4057,15 +4231,22 @@ struct AdapterRuntime::Impl {
         // (the flicker filter; 1 = at once).
         .sun = {to_sun[0], to_sun[1], -to_sun[2], fade_limit},
         .camera = {tan_x, tan_y, near_plane, depth_c},
+        // x: 2 = the RT sun shadow takeover test (RtPocSunTakeover): the game's sun shadow maps read "lit" in its own
+        // shaders, so the apply pass treats them as lit too (no gate) and the RT mask alone shadows the sun.
+#ifdef DETROIT_RT_POC
+        .shadow_info = {use_cascades ? (rt_poc::SunTakeoverActive() ? 2.f : 1.f) : 0.f, use_static ? 1.f : 0.f,
+                        sun.static_fade_start, contact::kSunToSkyRatio},
+#else
         .shadow_info = {use_cascades ? 1.f : 0.f, use_static ? 1.f : 0.f, sun.static_fade_start,
                         contact::kSunToSkyRatio},
+#endif
         // y-w: the shadow flicker filter (history valid, most frames (negative: hold this frame), on).
 #ifdef DETROIT_RT_POC
         .normal_info = {game_normals_view != VK_NULL_HANDLE ? 1.f : 0.f, filter_history_valid ? 1.f : 0.f,
-                        (sun_hold || no_scene_hold) ? -16.f : 16.f, filter_modes},
+                        (sun_hold || no_scene_hold || map_hold) ? -16.f : 16.f, filter_modes},
 #else
-        .normal_info = {game_normals_view != VK_NULL_HANDLE ? 1.f : 0.f, filter_history_valid ? 1.f : 0.f, 16.f,
-                        filter_modes},
+        .normal_info = {game_normals_view != VK_NULL_HANDLE ? 1.f : 0.f, filter_history_valid ? 1.f : 0.f,
+                        map_hold ? -16.f : 16.f, filter_modes},
 #endif
         .cascade_splits = {},
         .cascade_matrices = {},
@@ -4181,8 +4362,8 @@ struct AdapterRuntime::Impl {
                                              Bindings::kGameInfo, 0u, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                              &game_info, nullptr, nullptr};
       const VkDescriptorBufferInfo sun_light = sun_zones
-                                                   ? VkDescriptorBufferInfo{FromOpaque<VkBuffer>(sun.light0_buffer),
-                                                                            sun.light0_offset, 112u}
+                                                   ? VkDescriptorBufferInfo{FromOpaque<VkBuffer>(light0_buffer),
+                                                                            light0_offset, 112u}
                                                    : VkDescriptorBufferInfo{resources.constants_buffer, 0u, 112u};
       filter_writes[filter_write_count++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, resources.descriptor_set,
                                              Bindings::kSunLight, 0u, 1u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr,
@@ -4285,7 +4466,7 @@ struct AdapterRuntime::Impl {
         note(4u, "lighting split view", lighting_view);
         note(5u, "material info view", info_view);
         note(6u, "albedo view", albedo_view);
-        note(7u, "sun light buffer", sun_zones ? FromOpaque<VkBuffer>(sun.light0_buffer) : VK_NULL_HANDLE);
+        note(7u, "sun light buffer", sun_zones ? FromOpaque<VkBuffer>(light0_buffer) : VK_NULL_HANDLE);
         note(8u, "light array 0 buffer", lights_ok ? lights0.buffer : VK_NULL_HANDLE);
         note(9u, "light array 1 buffer", lights_ok ? lights1.buffer : VK_NULL_HANDLE);
         note(10u, "cluster cells buffer", lights_ok ? cells.buffer : VK_NULL_HANDLE);
@@ -4315,6 +4496,7 @@ struct AdapterRuntime::Impl {
                                      ? previous * 0.9f + static_cast<float>(ms) * 0.1f
                                      : static_cast<float>(ms);
           contact::g_gpu_time_ms.store(smoothed, std::memory_order_relaxed);
+          bug_watch::NoteGpu(ms);  // test build only (Dec 7 2026)
         }
       }
       resources.timing_pending = false;
@@ -4458,6 +4640,7 @@ struct AdapterRuntime::Impl {
     bundle->color.state.stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     bundle->color.state.access = VK_ACCESS_SHADER_WRITE_BIT;
     note_rt_frame();
+    bug_watch::NoteRun(bend_run, use_rt, no_scene_hold, lamps_wanted);  // test build only (Dec 7 2026)
     set_status(sun_on ? Status::kActive : Status::kActiveNoSun);
   }
 
@@ -4618,6 +4801,7 @@ AdapterResult AdapterRuntime::Initialize(const AdapterRuntimeCreateInfo& create_
   impl_->contact_available =
       impl_->ssgi_available && impl_->CreateContactObjects().Succeeded();
   if (!impl_->contact_available) impl_->DestroyContactObjects();
+  impl_->PrewarmPipelines();  // Dec 8 2026: shaders at start
   impl_->initialized = true;
   return Success();
 }

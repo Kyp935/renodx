@@ -23,7 +23,7 @@ struct Evaluation {
   bool output_valid = false;
   bool suppress_final_cas = false;
   bool effective_reset = false;
-  // Why DLSS / FSR had to reset this frame on its own (Dec 5 2026, author: "what are the required resets"): 0 = none
+  // Why DLSS / FSR had to reset this frame on its own (Dec 5 2026, the author: "what are the required resets"): 0 = none
   // (or only the game's), 1 = the first frame after it started or reconnected, 2 = its settings changed (rebuilt),
   // 3 = the frame(s) before could not use it (skipped_reason says why: a menu, pause, load or a missing input).
   std::uint32_t required_reset = 0u;

@@ -209,18 +209,20 @@ struct PipelineShaderDetails {
       const auto is_vulkan = device->get_api() == reshade::api::device_api::vulkan;
       const reshade::api::shader_desc desc = *static_cast<const reshade::api::shader_desc*>(subobject.data);
 
-      std::stringstream s;
-      s << "utils::shader::PipelineShaderDetails(";
-      s << "Pipeline: " << PRINT_PTR(pipeline.handle);
-      s << ", Index: " << i;
-      s << ", Type: " << subobject.type;
-      s << ", Stage: " << COMPATIBLE_STAGES[shader_type_index];
-      if (is_vulkan) {
-        s << ", Entry Point: " << desc.entry_point;
-      }
-      s << ", Count: " << subobject.count;
-      s << ", Code Size: " << desc.code_size;
+      // DGI override (Dec 8 2026, precompile work): the text below was built for every shader of every game pipeline
+      // (about 99k pipelines in Detroit) but only logged for an empty one, so it is now built only then.
       if (desc.code_size == 0) {
+        std::stringstream s;
+        s << "utils::shader::PipelineShaderDetails(";
+        s << "Pipeline: " << PRINT_PTR(pipeline.handle);
+        s << ", Index: " << i;
+        s << ", Type: " << subobject.type;
+        s << ", Stage: " << COMPATIBLE_STAGES[shader_type_index];
+        if (is_vulkan) {
+          s << ", Entry Point: " << desc.entry_point;
+        }
+        s << ", Count: " << subobject.count;
+        s << ", Code Size: " << desc.code_size;
         s << ", Code: (empty)";
         s << ")";
         reshade::log::message(reshade::log::level::debug, s.str().c_str());

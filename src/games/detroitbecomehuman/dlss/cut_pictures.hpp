@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: MIT
  *
- * Detroit Cut Pictures (test build only; Dec 4 2026 night; author: "It still looks like there are false camera cuts
+ * Detroit Cut Pictures (test build only; Dec 4 2026 night; the author: "It still looks like there are false camera cuts
  * while just walking", and asked whether the picture jumps to a new angle: "No, angle stays"). While on
  * (dgi-refl-test.txt "cutpics=1"), every real frame's back buffer is copied into one of kRing CPU-readable buffers
  * (no waiting). When a cut is seen (the game drops its reflection history, the camera chain sees a big jump, or the RT

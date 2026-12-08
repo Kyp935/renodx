@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: MIT
  *
- * Detroit Texture Sharpness (Dec 3 2026; author: "do all" for the upscaler list): a negative texture LOD bias on the
+ * Detroit Texture Sharpness (Dec 3 2026; the author: "do all" for the upscaler list): a negative texture LOD bias on the
  * game's material samplers while DLSS / FSR upscale, so textures are sampled for the screen's resolution instead of
  * the lower render resolution.
  *

@@ -96,6 +96,17 @@ float ComputeNearCoc16(float viewDepth)
     return coc * radiusScale * 16.0;
 }
 
+// The game's own (authored) near CoC, without the Enhanced focus / radius controls, in the same units (Dec 7 2026,
+// mark 9 fix below).
+float ComputeNativeNearCoc16(float viewDepth)
+{
+    return clamp(((_125._DOF._vfLensParam.z
+        * ((_125._DOF._vfLensParam.y - viewDepth)
+            / (_125._DOF._vfLensParam.x + viewDepth)))
+        - 1.2999999853491317480802536010742e-05)
+        * _125._DOF._vfLensParam.w, 0.0, 1.0) * 16.0;
+}
+
 vec4 ResolveFarBalanced(vec2 dofPosition, vec3 sharpColor)
 {
     ivec2 basePixel = ivec2(dofPosition);
@@ -429,7 +440,16 @@ vec3 CompositeEnhanced(
     {
         resolvedNear = vec4(farResult, nearSum.w);
     }
-    return mix(farResult, resolvedNear.xyz, vec3(resolvedNear.w));
+    // Foreground objects showed their own sharp copy under their blur (Dec 7 2026, mark 9: a fire hydrant close to the
+    // camera, with sharp detail and grass inside its outline). The gather's alpha counts the taps that are foreground,
+    // so it is ~0.5 just inside a foreground outline, and the layer under it there is the sharp object itself. A pixel
+    // that is itself foreground takes at least its own near coverage (as Jimenez 2014, UE4 Diaphragm DOF and FidelityFX
+    // DOF do). Enhanced modes only; Vanilla's composite is unchanged.
+    float ownNearCoverage = nearValidWeight > 0.0
+        ? smoothstep(1.0, 2.0, ComputeNativeNearCoc16(centerDepth))
+        : 0.0;
+    float nearAlpha = max(resolvedNear.w, ownNearCoverage);
+    return mix(farResult, resolvedNear.xyz, vec3(nearAlpha));
 }
 
 void main()

@@ -201,7 +201,7 @@ inline std::atomic<float> dlaa_sharpening_normalization = 1.f;
 // scene composite, and run DLSS only on that main-view set.
 inline std::shared_mutex main_temporal_command_list_mutex;
 inline std::unordered_set<std::uint64_t> main_temporal_command_lists;
-// Dec 5 2026 (author: one-frame flashes of the plain game while walking, many at mission starts): the game keeps adding
+// Dec 5 2026 (the author: one-frame flashes of the plain game while walking, many at mission starts): the game keeps adding
 // command buffers, and the first TAA in each new one stayed native until the scene composite marked it (no DLSS and
 // none of the adapter's effects that frame). The output images (b16) the main view's TAA writes: a new command buffer
 // whose TAA writes one of them is the main view at once. Auxiliary TAA passes write other images and stay native.
@@ -1624,7 +1624,7 @@ inline void AfterNativeTemporalDispatch(
       mode,
       inputs,
       evaluation_diagnostics ? &*evaluation_diagnostics : nullptr);
-  // Every reset DLSS / FSR made on its own (Dec 5 2026, author: "what are the required resets and how can we stop them
+  // Every reset DLSS / FSR made on its own (Dec 5 2026, the author: "what are the required resets and how can we stop them
   // from happening in the middle of play"): logged with its reason, at most 30 lines per session, so one in the middle
   // of play can be found. Not in menus (no DLSS frame there).
   if (evaluation.output_valid && evaluation.required_reset != 0u) {

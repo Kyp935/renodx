@@ -1,7 +1,7 @@
 #ifndef SRC_DETROITBECOMEHUMAN_HDR_DGI_LOOKS_H_
 #define SRC_DETROITBECOMEHUMAN_HDR_DGI_LOOKS_H_
 
-// DGI colour looks (Dec 3 2026, author: "different color grading options for more
+// DGI colour looks (Dec 3 2026, the author: "different color grading options for more
 // cinematic/lifelike"). Core add-on only. Each look has a strength (0 = off) and works on
 // scene-linear BT.709 light AFTER the game's own per-scene grade and BEFORE the tone
 // mapper, so HDR brightness and the peak stay correct. Mid grey (0.18) is never moved, so

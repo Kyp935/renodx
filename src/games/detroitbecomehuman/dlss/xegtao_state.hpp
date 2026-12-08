@@ -89,7 +89,7 @@ inline constexpr float kCortaoBackfaceBoost = 0.0f;
 // ---- Settings (written by the overlay) -------------------------------------
 // false = the game's own HBAO runs untouched (A/B toggle).
 inline std::atomic<bool> g_enabled{false};
-// Skip Game AO Passes (Dec 3 2026; review Worth 17; author: "Skip game's AO"; Off by default): while DGI's AO feeds the
+// Skip Game AO Passes (Dec 3 2026; review Worth 17; the author: "Skip game's AO"; Off by default): while DGI's AO feeds the
 // game (and Compare Split is off), the game's HBAO dispatch (0x2D2071B2) and the AO chain's tile dilation (0x94C0FAD2
 // between the HBAO and the blur) are skipped; DGI's AO is then recorded before the HBAO's place. Their outputs are read
 // only by the blur DGI replaces (AO reader probe, Dec 3: the HBAO's packed depth+AO and tile mask; the tile image is
@@ -131,7 +131,7 @@ inline constexpr std::uint32_t kRtaoProbeHeaderWords = 16u;
 inline constexpr std::uint32_t kRtaoProbeRayWords = 8u;
 inline constexpr std::uint32_t kRtaoProbeWords = kRtaoProbeHeaderWords + kRtaoProbeRays * kRtaoProbeRayWords;
 // RTAO back faces (Dec 5 2026): 1 = back-facing triangles are skipped, as the game's back-face culling hides them
-// (the DEFAULT since Dec 5, author: "Yes, make it default"); 0 = a hit on either side occludes (the rule before; test
+// (the DEFAULT since Dec 5, the author: "Yes, make it default"); 0 = a hit on either side occludes (the rule before; test
 // builds: dgi-refl-test.txt "aoback=0"). The probe found the bedroom strip's rays hitting the back of a wall mesh
 // (mesh 4416) 8-13 cm in front of the visible wall; with 1 the strip is gone (+0.07 ms).
 inline std::atomic<int> g_rtao_back_faces{1};
@@ -150,7 +150,7 @@ inline std::atomic<int> g_rtao_screen_check{1};
 // clamp pulled by over 0.05, 5 (RTAO) pixels that showed the history in a frame without a finished scene, 6 (RTAO)
 // pixels whose history was found through last frame's motion vectors; 7 frames counted.
 inline std::array<std::atomic<std::uint64_t>, 8> g_rtao_history_stats{};
-// Ambient Occlusion "Temporal Filter" (Dec 2 2026 evening, all builds, Off by default; author: item 4): XeGTAO /
+// Ambient Occlusion "Temporal Filter" (Dec 2 2026 evening, all builds, Off by default; the author: item 4): XeGTAO /
 // CORTAO / GT-VBAO keep a per-pixel history over frames (detroit_ao_history), reprojected with the game's own camera
 // step (its S_PASS view and previous-frame view, vulkan_layer.cpp RecordXegtaoTrace).
 inline std::atomic<bool> g_history{false};

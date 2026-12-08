@@ -421,7 +421,7 @@ void main() {
 
   vec4 scene = imageLoad(SceneColorRW, pixel);
   vec3 color = max(scene.rgb, vec3(0.0));
-  // The game's glass show-through (Dec 5 2026, author: "RT GI is rendering through glass" / "make sure all features handle
+  // The game's glass show-through (Dec 5 2026, the author: "RT GI is rendering through glass" / "make sure all features handle
   // glass properly"): the game's transparency composite (0x20593E9D, wip\upscaler-2026-12-03) writes
   // Output = glass light + opaque x a, with a (the glass transmittance, 1 = no glass) from its transparency layer. The
   // image this pass reads has alpha 1 everywhere, so the layer itself is copied (glass_copy::TakeLayer). Light our
@@ -499,7 +499,7 @@ void main() {
   // that write it) keep the screen-colour guess, which is far too light for dark hair (the author, Dec 2: a white sheen on
   // hair, gone with RT GI off). Their bounce may add at most half the pixel's own brightness, whatever the limit
   // setting (code review, Dec 2; ours: no published rule exists for an unknown albedo).
-  // Dec 5 2026 (author: "make sure RT GI handles hair properly, as it seems to overly brighten it"): the half-brightness
+  // Dec 5 2026 (the author: "make sure RT GI handles hair properly, as it seems to overly brighten it"): the half-brightness
   // cap still left dark hair visibly lifted. For these pixels the estimate now has no 0.3 floor (dark hair beside
   // lighter skin or a wall is as dark as it looks, not 0.3 of the area's colour), and the cap is a quarter.
   // (The floor is dropped above, where the albedo is chosen.)
@@ -514,7 +514,7 @@ void main() {
   bounce *= show_through;
   vec3 result = color - color * show_through * (1.0 - ambient_visibility) + bounce;
 
-  // With the game's lighting split (Material Colors; Dec 2 2026, author: "replace instead of add"): the occlusion
+  // With the game's lighting split (Material Colors; Dec 2 2026, the author: "replace instead of add"): the occlusion
   // darkens only the game's own indirect light (its probe GI x albedo, after its AO), never its direct light (sun,
   // lamps) or the reflections it adds later. Occlusion belongs to indirect light only (GTAO, Jimenez et al. 2016);
   // indirect = ambient x visibility + screen-space bounce (visibility bitmask, Therrien et al. 2023). Only matters

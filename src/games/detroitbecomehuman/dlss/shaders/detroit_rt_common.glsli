@@ -93,7 +93,7 @@ layout(set = 1, binding = 3, std140) uniform RtParams {
   vec4 denoise2;     // x: guide normals in world space (1) or view space (0); y-w: denoiser only
 } sp;
 
-// Colour memory look-ups (Dec 4 2026, author: "all features need to run independent of each other"): the reflection
+// Colour memory look-ups (Dec 4 2026, the author: "all features need to run independent of each other"): the reflection
 // trace follows its "Colour Memory" option (sp.cache.x bit 0), RT GI looks up whenever it runs (bit 1), so turning
 // a reflections option off no longer takes RT GI's colours away. detroit_rt_gi sets g_memory_for_gi.
 bool g_memory_for_gi = false;
@@ -740,22 +740,38 @@ void DistanceMapLearn(vec3 dir_world, vec3 c, uint record) {
   DistanceMapLearnAt(DistanceMapTexel(dir_world, kDistanceMapCoarse, kDistanceMapSize * kDistanceMapSize), c, record);
 }
 
-// The colour the screen showed far away in this world direction lately (the fine map, else the coarse).
+// One level of the map, filtered (Dec 8 2026, the author: "the sky looks very pixelated in the reflections": one texel of the
+// 512 x 512 map covers ~10-15 screen pixels of a mirror-like puddle, and it was read without filtering, so the sky showed
+// as blocks). The four nearest texels, weighted bilinearly; unwritten or too old ones are left out (the rest renormalised).
+bool DistanceMapSample(vec3 dir_world, uint size, uint base, uint record, out vec3 c) {
+  c = vec3(0.0);
+  const vec2 p = clamp(MemoryOctEncode(normalize(dir_world)), 0.0, 1.0) * float(size) - 0.5;
+  const ivec2 p0 = ivec2(floor(p));
+  const vec2 f = p - vec2(p0);
+  vec3 sum = vec3(0.0);
+  float weight = 0.0;
+  for (int k = 0; k < 4; ++k) {
+    const ivec2 q = clamp(p0 + ivec2(k & 1, k >> 1), ivec2(0), ivec2(int(size) - 1));
+    const float w = ((k & 1) != 0 ? f.x : 1.0 - f.x) * ((k >> 1) != 0 ? f.y : 1.0 - f.y);
+    const uvec4 e = rt_distance_map[base + uint(q.y) * size + uint(q.x)];
+    if (e.w == 0u || ((record - e.z) & 0xFFFFFFu) > kDistanceMapMaxAge) continue;
+    const vec3 t = vec3(unpackHalf2x16(e.x), unpackHalf2x16(e.y).x);
+    if (any(isnan(t)) || any(isinf(t))) continue;
+    sum += max(t, vec3(0.0)) * w;
+    weight += w;
+  }
+  if (!(weight > 1.0e-4)) return false;
+  c = sum / weight;
+  return true;
+}
+
+// The colour the screen showed far away in this world direction lately (the fine map, else the coarse; both filtered).
 bool DistanceMapFind(vec3 dir_world, out vec3 c) {
   c = vec3(0.0);
   if (any(isnan(dir_world)) || !(dot(dir_world, dir_world) > 0.0)) return false;
   const uint record = MemoryRecord();
-  for (int level = 0; level < 2; ++level) {
-    const uint i = level == 0 ? DistanceMapTexel(dir_world, kDistanceMapSize, 0u)
-                              : DistanceMapTexel(dir_world, kDistanceMapCoarse, kDistanceMapSize * kDistanceMapSize);
-    const uvec4 e = rt_distance_map[i];
-    if (e.w == 0u || ((record - e.z) & 0xFFFFFFu) > kDistanceMapMaxAge) continue;
-    c = vec3(unpackHalf2x16(e.x), unpackHalf2x16(e.y).x);
-    if (any(isnan(c)) || any(isinf(c))) continue;
-    c = max(c, vec3(0.0));
-    return true;
-  }
-  return false;
+  if (DistanceMapSample(dir_world, kDistanceMapSize, 0u, record, c)) return true;
+  return DistanceMapSample(dir_world, kDistanceMapCoarse, kDistanceMapSize * kDistanceMapSize, record, c);
 }
 
 // What the memory holds at world point p for a ray travelling dir (world space): the weight (0 =

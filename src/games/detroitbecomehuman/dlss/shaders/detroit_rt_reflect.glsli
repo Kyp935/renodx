@@ -137,6 +137,57 @@ bool SeeThroughAt(vec3 hit_view, uint eye, int instance) {
 }
 ivec2 g_spec_pix = ivec2(0);    // the pixel in the game's render-size images (zone IDs)
 
+#ifndef RT_LEAF_ALPHA
+#define RT_LEAF_ALPHA 0
+#endif
+#if RT_LEAF_ALPHA
+// ---- See-through leaves (Dec 8 2026; detroit_rt_reflect_leaf*): the game's own cut-out test at each hit ----
+// Alpha-tested objects whose pixel shader's test was read (rt_poc.cpp ParseLeafTest) are non-opaque in the scene and
+// have a table entry after the job entries: 3 uvec4 per instance (instance index = job index). The game's bindless
+// set is set 4: its textures (b12) and its material buffers (b34), read exactly as its shaders read them.
+layout(set = 4, binding = 12) uniform sampler2D LeafTextures[];
+layout(set = 4, binding = 34, std430) readonly buffer LeafMaterial { uint words[]; } LeafMaterials[];
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer LeafU32 { uint v; };
+
+// One vertex's UV (format: 1 two floats, 2 two halves, 3 two 16-bit unorm, 4 two 16-bit snorm).
+vec2 LeafUv(uint64_t base, uint stride, uint format, uint index) {
+  const uint64_t at = base + uint64_t(index) * uint64_t(stride);
+  const uint first = LeafU32(at).v;
+  if (format == 1u) return vec2(uintBitsToFloat(first), uintBitsToFloat(LeafU32(at + uint64_t(4)).v));
+  if (format == 2u) return unpackHalf2x16(first);
+  if (format == 3u) return unpackUnorm2x16(first);
+  return unpackSnorm2x16(first);
+}
+
+// False where the game's shader would discard this point of the candidate triangle (a gap between leaves).
+bool LeafKeeps(uint instance, uint primitive, vec2 bary, float t) {
+  const uint base = rt_jobs.capacity + instance * 3u;
+  const uvec4 a = rt_jobs.entries[base];
+  const uvec4 b = rt_jobs.entries[base + 1u];
+  const uvec4 c = rt_jobs.entries[base + 2u];  // bounds (Dec 8 2026, GPU crash): UV vertices, textures, materials
+  if ((b.z & 1u) == 0u) return true;  // no entry: solid
+  if (b.x >= c.z) return true;        // material outside the game's array: solid
+  const uint64_t triangle = packUint2x32(a.zw) + uint64_t(primitive) * uint64_t(12);
+  const uint i0 = LeafU32(triangle).v;
+  const uint i1 = LeafU32(triangle + uint64_t(4)).v;
+  const uint i2 = LeafU32(triangle + uint64_t(8)).v;
+  if (max(i0, max(i1, i2)) >= c.x) return true;  // past the UV buffer: solid
+  const uint64_t uv_base = packUint2x32(a.xy);
+  const uint format = (b.z >> 4u) & 15u;
+  vec2 uv = LeafUv(uv_base, b.y, format, i0) * (1.0 - bary.x - bary.y) + LeafUv(uv_base, b.y, format, i1) * bary.x
+            + LeafUv(uv_base, b.y, format, i2) * bary.y;
+  if ((b.z & 8u) != 0u) uv.y = -uv.y;
+  const uint word = (b.z >> 8u) & 255u;
+  if (word >= uint(LeafMaterials[nonuniformEXT(b.x)].words.length())) return true;  // past the material's data: solid
+  const uint texture_index = LeafMaterials[nonuniformEXT(b.x)].words[word];
+  if (texture_index >= c.y) return true;  // texture outside the game's array: solid
+  // A coarser mip further away (the reflection's footprint grows with distance); full detail within 1 m.
+  const float lod = clamp(log2(max(t, 1.0)), 0.0, 6.0);
+  const vec4 texel = textureLod(LeafTextures[nonuniformEXT(texture_index)], uv, lod);
+  return texel[(b.z >> 1u) & 3u] >= uintBitsToFloat(b.w);
+}
+#endif
+
 #if RT_AIM
 // ---- Cubemap aiming: the game's cubemap pass's data (set 3) ------------------
 // Copies of the game's structs (std140, as the decompiled 0x32EC9A05 declares them).
@@ -362,9 +413,23 @@ RayResult TraceRayRt(vec2 uv0, vec3 P0, vec3 N, vec3 H, vec3 R, float roughness,
   vec3 hit_view = vec3(0.0);
   rayQueryEXT query;
   for (;;) {
+#if RT_LEAF_ALPHA
+    // Not forced opaque: the leaf instances report candidates, confirmed where the game's texture is not cut out.
+    rayQueryInitializeEXT(query, RtScene, gl_RayFlagsNoneEXT, mask & 0xFFu, origin, t_min, R, max_t);
+    while (rayQueryProceedEXT(query)) {
+      if (rayQueryGetIntersectionTypeEXT(query, false) == gl_RayQueryCandidateIntersectionTriangleEXT
+          && LeafKeeps(uint(rayQueryGetIntersectionInstanceIdEXT(query, false)),
+                       uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, false)),
+                       rayQueryGetIntersectionBarycentricsEXT(query, false),
+                       rayQueryGetIntersectionTEXT(query, false))) {
+        rayQueryConfirmIntersectionEXT(query);
+      }
+    }
+#else
     rayQueryInitializeEXT(query, RtScene, gl_RayFlagsOpaqueEXT, mask & 0xFFu, origin, t_min, R, max_t);
     while (rayQueryProceedEXT(query)) {
     }
+#endif
     if (rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
       return MissResult(result, uv0, R, eye);  // nothing within reach: the map, else the game's cubemap
     }

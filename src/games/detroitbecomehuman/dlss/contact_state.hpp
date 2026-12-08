@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 
 namespace renodx::games::detroitbecomehuman::dlss::contact {
@@ -85,11 +86,11 @@ inline std::atomic<bool> g_filter{false};
 inline constexpr float kFilterFadeLimit = 0.25f;
 // 6 Lamp Shadows, 7 AO Bounce / Micro-Shadows (Dec 3 2026), 8 Glass Layer (Shadows Before Glass, Dec 3 2026).
 inline constexpr int kDebugViewCount = 9;
-// RT AO's "Black and White AO" debug view (Dec 5 2026, test builds; author: "a greyscale ... that shows AO/occlusion"):
+// RT AO's "Black and White AO" debug view (Dec 5 2026, test builds; the author: "a greyscale ... that shows AO/occlusion"):
 // the apply pass shows the AO factor the game applied to each pixel's indirect light (Material Colors' info .b: our
 // RT AO as the game used it), white = open, black = fully occluded. Set by addon.cpp only while RT AO runs.
 inline std::atomic<bool> g_rt_ao_bw_view{false};
-// Its 5-second check (Dec 5 2026, test builds; author: the whole view flickers back to normal colours while walking):
+// Its 5-second check (Dec 5 2026, test builds; the author: the whole view flickers back to normal colours while walking):
 // 0 contact pass calls, 1-7 exits by Status (index 1 + status), 8 apply passes, 9 of them without the material info
 // (white), 10 the longest gap between calls (ms), 11 gaps over 50 ms.
 inline std::atomic<std::uint32_t> g_bw_check[12] = {};
@@ -101,12 +102,12 @@ inline std::atomic<std::uint64_t> g_bw_window_ms{0u};
 // default.
 inline std::atomic<bool> g_before_glass{false};
 
-// ---- Dec 3 2026: more of the game's lighting (author: "1 2 and 3"; all Off by default, all need Material Colors) ----
+// ---- Dec 3 2026: more of the game's lighting (the author: "1 2 and 3"; all Off by default, all need Material Colors) ----
 // Lamp Shadows (Contact Shadows menu): contact shadows for the game's own lamps (point, spot and projector lights) and
 // unshadowed directional lights, from its clustered light list (S_PASS _ClusterInfo, g_rbClusterCells / Indices,
 // g_cbLightArray0 / 1): each pixel's lights are looked up the way its materials do, the game's direct light is shared
 // among them by their own colour, intensity, falloff and N.L, and a short screen-space ray toward each of the
-// brightest few lamps takes away that lamp's share where it is blocked. Since the Dec 3 2026 morning test (author: face
+// brightest few lamps takes away that lamp's share where it is blocked. Since the Dec 3 2026 morning test (the author: face
 // flicker in the elevator and menu; a smeared plant shadow while turning the camera): no rays on skin, and none toward
 // lamps the game shadows itself (_uiScatteringAndShadowAttenuation != ~0).
 inline std::atomic<bool> g_lamps{false};
@@ -274,6 +275,8 @@ inline std::mutex g_sun_mutex;
 inline Sun g_sun = {};  // the last capture with an active sun
 inline std::atomic<std::uint64_t> g_sun_tick_ms{0u};         // last capture; 0 = never
 inline std::atomic<std::uint64_t> g_sun_active_tick_ms{0u};  // last capture with a sun
+// When the contact pass last recorded (Dec 7 2026): captures newer than this belong to the frame being recorded.
+inline std::atomic<std::uint64_t> g_prev_pass_ms{0u};
 
 // A capture older than this is stale (loading screens, menus).
 inline constexpr std::uint64_t kSunMaxAgeMs = 500u;
@@ -281,11 +284,48 @@ inline constexpr std::uint64_t kSunMaxAgeMs = 500u;
 // accepted capture without sun shadows (another camera's pass) must not make
 // the contact shadows flicker.
 inline constexpr std::uint64_t kSunHoldMs = 300u;
+// The longest single frame CopySun treats as a slow frame rather than a stall (Dec 7 2026).
+inline constexpr std::uint64_t kSunFrameMaxMs = 3000u;
 
-inline void PublishSun(const Sun& sun, std::uint64_t now_ms) {
-  if (sun.active) {
+// Captures of one frame (Dec 7 2026): the game's S_PASS sets of one frame are captured within a few ms.
+inline constexpr std::uint64_t kSameFrameMs = 12u;
+// Frames' captures that kept the shadow maps of an earlier capture of the same frame, and frames the contact pass
+// held last frame's shadows for want of the maps (Dec 7 2026; logged by the contact check line, reset there).
+inline std::atomic<std::uint32_t> g_maps_kept{0u};
+inline std::atomic<std::uint32_t> g_map_hold_frames{0u};
+// Frames whose sun was steadied (a world-space wobble under 3 deg) and the largest wobble, in millidegrees (Dec 7 2026).
+inline std::atomic<std::uint32_t> g_sun_steadied{0u};
+inline std::atomic<std::uint32_t> g_sun_steadied_max_mdeg{0u};
+// The sun's light-array entry (zone check) per frame (Dec 8 2026): this frame's, last one kept (missing this frame,
+// under 250 ms old, its buffers not destroyed since), none.
+inline std::atomic<std::uint32_t> g_light0_fresh{0u};
+inline std::atomic<std::uint32_t> g_light0_kept{0u};
+inline std::atomic<std::uint32_t> g_light0_none{0u};
+
+inline void PublishSun(const Sun& captured, std::uint64_t now_ms) {
+  if (captured.active) {
     {
       const std::lock_guard lock(g_sun_mutex);
+      Sun sun = captured;
+      // Dec 7 2026 (the author: "RT sun shadows ... flickers, when looking at sun visibility debug view the whole screen
+      // flickers, sometimes showing green outlined geometry"): about 1 frame in 10 the frame's newest capture came from a
+      // game set with no shadow maps bound (the shadow map check's "no view", 1106 of 13444 frames), so the contact pass
+      // had no sun map that frame: no darkening, the Sun Visibility view black but for the zone check's green edges.
+      // When an earlier capture of the same frame (same camera and projection, at most kSameFrameMs before, no shadow
+      // map destroyed since: same generation) had the maps, the game itself uses them this frame: keep them.
+      const auto last_active = g_sun_active_tick_ms.load(std::memory_order_acquire);
+      if (sun.shadow_views[0] == 0u && sun.shadow_constants && g_sun.active && g_sun.shadow_constants
+          && g_sun.shadow_views[0] != 0u && g_sun.shadow_generation == sun.shadow_generation && last_active != 0u
+          && now_ms >= last_active && now_ms - last_active <= kSameFrameMs && sun.capture_view_known
+          && g_sun.capture_view_known && std::memcmp(sun.capture_view, g_sun.capture_view, sizeof(sun.capture_view)) == 0
+          && sun.capture_projection[0] == g_sun.capture_projection[0]
+          && sun.capture_projection[1] == g_sun.capture_projection[1]) {
+        for (int i = 0; i < 2; ++i) {
+          sun.shadow_views[i] = g_sun.shadow_views[i];
+          sun.shadow_layouts[i] = g_sun.shadow_layouts[i];
+        }
+        g_maps_kept.fetch_add(1u, std::memory_order_relaxed);
+      }
       g_sun = sun;
     }
     g_sun_active_tick_ms.store(now_ms, std::memory_order_release);
@@ -295,11 +335,18 @@ inline void PublishSun(const Sun& sun, std::uint64_t now_ms) {
 
 // False while there is no recent capture at all; otherwise *out is the last
 // active sun, or inactive once it has been gone for kSunHoldMs.
-[[nodiscard]] inline bool CopySun(Sun* out, std::uint64_t now_ms) {
+// Slow frames (Dec 7 2026, bug watch: one frame of 0.3-1.5 s switched the sun passes and Lamp Shadows off for a frame,
+// "waiting for the camera" / "active without a sun", seen as blinks): a capture made since the caller's previous pass
+// (fresh_since_ms, 0 = unknown) is this frame's, however long ago it was; and the hold is measured between captures
+// (the newest one against the last one with a sun), not against the clock.
+[[nodiscard]] inline bool CopySun(Sun* out, std::uint64_t now_ms, std::uint64_t fresh_since_ms = 0u) {
   const auto tick = g_sun_tick_ms.load(std::memory_order_acquire);
-  if (tick == 0u || (now_ms > tick && now_ms - tick > kSunMaxAgeMs)) return false;
+  if (tick == 0u) return false;
+  // Never older than kSunFrameMaxMs (the pass was off for a while: its previous run is no guide then).
+  const bool this_frame = fresh_since_ms != 0u && tick >= fresh_since_ms && now_ms - tick <= kSunFrameMaxMs;
+  if (!this_frame && now_ms > tick && now_ms - tick > kSunMaxAgeMs) return false;
   const auto active_tick = g_sun_active_tick_ms.load(std::memory_order_acquire);
-  if (active_tick == 0u || (now_ms > active_tick && now_ms - active_tick > kSunHoldMs)) {
+  if (active_tick == 0u || (tick > active_tick && tick - active_tick > kSunHoldMs)) {
     *out = {};
     return true;
   }

@@ -64,13 +64,15 @@ rt;
 // on probe frames over the tested pixels of the conversion in use); normals (Dec 2, pixels with depth): 12 the
 // game's flagged normal, 13 its unflagged normal (agrees with the depth-built one), 14 depth-built (the unflagged
 // game normal disagreed), 15 depth-built (no game normal), 16 / 17 flagged / unflagged game normals within 45 deg
-// of the depth-built one.
+// of the depth-built one; what blocked the ray (Dec 8 2026, the conversion in use): 18 a static object's front face,
+// 19 a static back face from 0.75 m, 20 a moving object, 21 a remembered copy; 22 pixels on a moving object (own limbs
+// skipped up to kOwnLimbsM); 23 spare.
 layout(set = 0, binding = 9, std430) buffer RtShadowStats { uint stats[]; };
 
 // Set 1: the RT scene (rt_poc.cpp: top level).
 layout(set = 1, binding = 0) uniform accelerationStructureEXT RtScene;
 
-const uint kCounters = 18u;
+const uint kCounters = 24u;
 shared uint group_counts[kCounters];
 
 // ---- From detroit_contact_apply (the same view space and the game's shadow-map lookup) -------------------------
@@ -191,7 +193,8 @@ void Basis(vec3 n, out vec3 t, out vec3 b) {
 vec3 Axes(uint v) { return vec3(1.0, (v & 1u) != 0u ? -1.0 : 1.0, (v & 2u) != 0u ? 1.0 : -1.0); }
 
 // 1 = the sun reaches p (this pass's view space) through the RT scene with conversion v; 0 = blocked.
-float TraceSun(vec3 p, vec3 n, vec3 to_sun, uint v, vec2 noise) {
+// count: add to the blocker counters (18-22; the conversion in use only, not the probe's other three).
+float TraceSun(vec3 p, vec3 n, vec3 to_sun, uint v, vec2 noise, bool count) {
   const vec3 f = Axes(v);
   const mat3 turn = transpose(mat3(rt.row0.xyz, rt.row1.xyz, rt.row2.xyz));
   const vec3 move = vec3(rt.row0.w, rt.row1.w, rt.row2.w);
@@ -212,17 +215,81 @@ float TraceSun(vec3 p, vec3 n, vec3 to_sun, uint v, vec2 noise) {
   // Masks 0x10 / 0x20 (rt_poc.cpp kMaskOpaque*): static / moving objects that are not alpha-tested. Leaves, hair
   // and fences are solid in the RT scene (no texture lookups), so they are left to the game's shadow map, which
   // lets the sun through their gaps (Dec 2 test 1: solid leaves shadowed nearly everything under the trees).
-  rayQueryInitializeEXT(q, RtScene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0x10u, origin,
-                        rt.params.z, dir, length_m);
+  // Dec 7 2026 (the author's shots 23:27-23:28: whole ground triangles dark, white lines along their edges): the RT copy of the
+  // ground can sit a little above the ground the game drew (another level of detail), so a ray starting on the drawn
+  // ground left the RT ground through its back face and counted as shadowed. Back faces are now left out for the first
+  // kBackFaceSkipM (culled in hardware, as RT AO's rays since Dec 5); every front face, and back faces further on (an
+  // awning's underside), still block the sun.
+  const float kBackFaceSkipM = 0.75;
+  // Dec 7 2026 late (the author's shots 23:38: thin dark lines along the ground's triangle edges): the RT ground's facets can
+  // stand up to a centimetre or so off the drawn (smooth-shaded) ground, more far away (coarser level of detail). A ray
+  // leaving at a grazing angle stays within that gap for gap / sin(angle) metres and hit the next facet's front face.
+  // The first hits are skipped for that distance (capped at 25 cm, so objects standing on the ground still shadow it).
+  const float kFacetGapM = 0.01 + 0.004 * length(p);
+  const float grazing_near = min(kFacetGapM / max(dot(ns, ls), 0.1), 0.25);
+  rayQueryInitializeEXT(q, RtScene,
+                        gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+                        0x10u, origin, max(rt.params.z, grazing_near), dir, length_m);
   while (rayQueryProceedEXT(q)) {
   }
-  if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT) return 0.0;
+  if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+    if (count) atomicAdd(group_counts[18], 1u);
+    return 0.0;
+  }
+  if (length_m > kBackFaceSkipM) {
+    rayQueryEXT qb;
+    rayQueryInitializeEXT(qb, RtScene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0x10u, origin,
+                          max(rt.params.z, kBackFaceSkipM), dir, length_m);
+    while (rayQueryProceedEXT(qb)) {
+    }
+    if (rayQueryGetIntersectionTypeEXT(qb, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+      if (count) atomicAdd(group_counts[19], 1u);
+      return 0.0;
+    }
+  }
+  // Moving objects are a frame behind in the RT scene. Dec 8 2026 (the author: blotches on the back of Connor's jacket while
+  // walking, mark 3 at 23:50:55): a ray leaving his jacket met last frame's copy of his own body from the inside and
+  // counted as shadow. Back faces are skipped (as RT AO's rays since Dec 5): a copy of the start surface is left through
+  // its back face; another object (or another limb) is met on its front face and still shadows.
+  // Dec 8 2026 (the author: smaller blotches still on his back): his own arms' frame-old copies are met on their front faces.
+  // A pixel on a moving object (a short probe back through the surface finds a moving copy within 10 cm: he moves ~5 cm a frame) skips moving
+  // hits closer than kOwnLimbsM; the game's own shadow map still gives a character's self-shadowing.
+  const float kOwnLimbsM = 0.35;
+  float moving_near = rt.params.w;
+  {
+    rayQueryEXT qp;
+    rayQueryInitializeEXT(qp, RtScene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0x20u,
+                          ps + ns * 0.10, 0.0, -ns, 0.20);
+    while (rayQueryProceedEXT(qp)) {
+    }
+    if (rayQueryGetIntersectionTypeEXT(qp, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+      moving_near = max(moving_near, kOwnLimbsM);
+      if (count) atomicAdd(group_counts[22], 1u);
+    }
+  }
   rayQueryEXT qm;
-  rayQueryInitializeEXT(qm, RtScene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0x20u, origin,
-                        rt.params.w, dir, length_m);
+  rayQueryInitializeEXT(qm, RtScene,
+                        gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+                        0x20u, origin, moving_near, dir, length_m);
   while (rayQueryProceedEXT(qm)) {
   }
-  if (rayQueryGetIntersectionTypeEXT(qm, true) == gl_RayQueryCommittedIntersectionTriangleEXT) return 0.0;
+  if (rayQueryGetIntersectionTypeEXT(qm, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+    if (count) atomicAdd(group_counts[20], 1u);
+    return 0.0;
+  }
+  // Remembered copies of solid meshes (mask 0x80, Dec 7 2026; the author: "shadows disappear and reappear depending on the
+  // direction the camera is pointing"): the game draws only what the camera sees, so a tree behind the camera was not
+  // in the scene and cast no shadow. Hits from 25 cm on only: a remembered copy can sit a few cm off its object (another
+  // level of detail, a camera error), and must not shadow that object's own surface.
+  rayQueryEXT qg;
+  rayQueryInitializeEXT(qg, RtScene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0x80u, origin,
+                        max(rt.params.z, 0.25), dir, length_m);
+  while (rayQueryProceedEXT(qg)) {
+  }
+  if (rayQueryGetIntersectionTypeEXT(qg, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+    if (count) atomicAdd(group_counts[21], 1u);
+    return 0.0;
+  }
   return 1.0;
 }
 
@@ -272,7 +339,7 @@ void main() {
       if (n_dot_l > 0.0 && !any(isnan(p)) && !any(isnan(n))) {
         const vec2 noise = SpatioTemporalNoise(uvec2(pixel), rt.control.z);
         const uint chosen = min(rt.control.x, 3u);
-        mask = TraceSun(p, n, to_sun, chosen, noise);
+        mask = TraceSun(p, n, to_sun, chosen, noise, true);
         atomicAdd(group_counts[8], 1u);
         if (mask < 0.5) atomicAdd(group_counts[9], 1u);
         if (rt.control.y == 1u && n_dot_l > 0.25) {
@@ -280,7 +347,7 @@ void main() {
           if (game >= 0.0 && (game < 0.1 || game > 0.9)) {
             const bool game_lit = game > 0.5;
             for (uint v = 0u; v < 4u; ++v) {
-              const float rt_v = v == chosen ? mask : TraceSun(p, n, to_sun, v, noise);
+              const float rt_v = v == chosen ? mask : TraceSun(p, n, to_sun, v, noise, false);
               const bool rt_lit = rt_v > 0.5;
               if (rt_lit == game_lit) atomicAdd(group_counts[2u * v], 1u);
               atomicAdd(group_counts[2u * v + 1u], 1u);

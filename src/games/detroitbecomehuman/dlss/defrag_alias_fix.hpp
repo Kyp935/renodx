@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: MIT
  *
- * Detroit memory tidy-up fix (Dec 3 2026, all builds). author: "the game crashed when i went to the main menu", with
+ * Detroit memory tidy-up fix (Dec 3 2026, all builds). the author: "the game crashed when i went to the main menu", with
  * Ultrawide on at the Quality render scale ("i switched back to ultra performance mode and it stopped crashing").
  *
  * What goes wrong (game code, Epic build; found with call stacks and the disassembly, Dec 3 2026):

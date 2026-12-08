@@ -14,6 +14,8 @@
 #include "fg_swapchain.hpp"
 #include "adapter_shaders.hpp"
 #include "fg_streamline.hpp"
+#include "bug_watch.hpp"  // pipeline timing (Dec 7 2026, test builds)
+#include "pipeline_disk_cache.hpp"  // Dec 8 2026: the flip and HUD pipelines join the mod's saved pipeline cache
 
 #include <Windows.h>
 
@@ -162,6 +164,9 @@ enum class Next : std::size_t {
   kCmdBeginRenderPass,
   kCmdEndRenderPass,
   kCmdPipelineBarrier,
+  // Pipeline timing (Dec 7 2026, test builds only: bug_watch.hpp).
+  kCreateGraphicsPipelines,
+  kCreateComputePipelines,
   kCount,
 };
 std::array<std::atomic<PFN_vkVoidFunction>, static_cast<std::size_t>(Next::kCount)> g_next = {};
@@ -3402,7 +3407,9 @@ bool InitFlipLocked() {
   pipeline.stage.module = module;
   pipeline.stage.pName = "main";
   pipeline.layout = flip.pipeline_layout;
-  const VkResult created = flip.create_pipelines(device, VK_NULL_HANDLE, 1u, &pipeline, nullptr, &flip.pipeline);
+  const VkResult created = flip.create_pipelines(
+      device, pipeline_disk_cache::Get(device, g_amd_get_device_proc_addr), 1u, &pipeline, nullptr, &flip.pipeline);
+  if (created == VK_SUCCESS) pipeline_disk_cache::NoteCreated(spirv.data(), spirv.size_bytes());
   flip.destroy_shader(device, module, nullptr);
   if (created != VK_SUCCESS) return false;
   flip.available = true;
@@ -4265,7 +4272,9 @@ bool CreateHudPipeline(std::span<const std::uint32_t> spirv, VkPipelineLayout la
   pipeline.stage.module = module;
   pipeline.stage.pName = "main";
   pipeline.layout = layout;
-  const VkResult created = hud.create_pipelines(device, VK_NULL_HANDLE, 1u, &pipeline, nullptr, out);
+  const VkResult created = hud.create_pipelines(
+      device, pipeline_disk_cache::Get(device, g_amd_get_device_proc_addr), 1u, &pipeline, nullptr, out);
+  if (created == VK_SUCCESS) pipeline_disk_cache::NoteCreated(spirv.data(), spirv.size_bytes());
   hud.destroy_shader(device, module, nullptr);
   return created == VK_SUCCESS;
 }
@@ -6260,6 +6269,27 @@ VKAPI_ATTR VkResult VKAPI_CALL LowerDeviceWaitIdle(VkDevice device) {
   return combined;
 }
 
+// Pipeline timing (Dec 7 2026, test builds only; bug_watch.hpp): the driver's time per pipeline-creation call.
+VKAPI_ATTR VkResult VKAPI_CALL LowerCreateGraphicsPipelines(
+    VkDevice device, VkPipelineCache cache, std::uint32_t count, const VkGraphicsPipelineCreateInfo* infos,
+    const VkAllocationCallbacks* allocator, VkPipeline* pipelines) {
+  const auto next = NextFunction<PFN_vkCreateGraphicsPipelines>(Next::kCreateGraphicsPipelines);
+  const std::uint64_t start = bug_watch::NowUs();
+  const VkResult result = next(device, cache, count, infos, allocator, pipelines);
+  bug_watch::NoteDriverPipelines(count, bug_watch::NowUs() - start, cache != VK_NULL_HANDLE);
+  return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL LowerCreateComputePipelines(
+    VkDevice device, VkPipelineCache cache, std::uint32_t count, const VkComputePipelineCreateInfo* infos,
+    const VkAllocationCallbacks* allocator, VkPipeline* pipelines) {
+  const auto next = NextFunction<PFN_vkCreateComputePipelines>(Next::kCreateComputePipelines);
+  const std::uint64_t start = bug_watch::NowUs();
+  const VkResult result = next(device, cache, count, infos, allocator, pipelines);
+  bug_watch::NoteDriverPipelines(count, bug_watch::NowUs() - start, cache != VK_NULL_HANDLE);
+  return result;
+}
+
 struct LowerEntry {
   const char* name;
   Next which;
@@ -6267,6 +6297,12 @@ struct LowerEntry {
 };
 
 const std::array kLowerEntries = {
+#ifdef DETROIT_TEST_TOOLS
+    LowerEntry{"vkCreateGraphicsPipelines", Next::kCreateGraphicsPipelines,
+               reinterpret_cast<PFN_vkVoidFunction>(&LowerCreateGraphicsPipelines)},
+    LowerEntry{"vkCreateComputePipelines", Next::kCreateComputePipelines,
+               reinterpret_cast<PFN_vkVoidFunction>(&LowerCreateComputePipelines)},
+#endif
     LowerEntry{"vkCreateSwapchainKHR", Next::kCreateSwapchain,
                reinterpret_cast<PFN_vkVoidFunction>(&LowerCreateSwapchainKHR)},
     LowerEntry{"vkDestroySwapchainKHR", Next::kDestroySwapchain,

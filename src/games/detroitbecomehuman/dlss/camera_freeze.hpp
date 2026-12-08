@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: MIT
  *
- * Detroit Camera Freeze / free camera / time pause (Dec 3 2026; author: "is there a way we can stop the camera from
+ * Detroit Camera Freeze / free camera / time pause (Dec 3 2026; the author: "is there a way we can stop the camera from
  * moving? ... that can help alot with comparisons", "Build it", "Yes, pause time", "can we also add a freecam style
  * settings, so we can take screenshots at the exact same positions"). A test tool, Off by default.
  *
@@ -551,7 +551,7 @@ inline bool Install() {
 }
 
 // From the present event: the keys, while the game has focus. Freeze key toggles; Ctrl+1..3 saves the held camera;
-// 1..3 goes to a saved position (freezing first).
+// 1..3 goes to a saved position while the camera is held (Dec 7 2026: no longer freezes first).
 inline void OnPresent(void* window) {
   if (!g_installed.load(std::memory_order_acquire)) return;
   static bool freeze_down = false;
@@ -568,8 +568,9 @@ inline void OnPresent(void* window) {
     if (down && !slot_down[static_cast<std::size_t>(s)]) {
       if (KeyDown(VK_CONTROL)) {
         if (Wanted()) g_save_slot.store(s + 1, std::memory_order_release);
-      } else if (key != 0) {
-        g_key_freeze.store(true, std::memory_order_release);
+      } else if (key != 0 && g_key_freeze.load(std::memory_order_acquire)) {
+        // Only while the camera is already held (Dec 7 2026, the author: "it keeps moving the camera when i use the number
+        // keys which i need to play"): the game uses 1-3 in play.
         g_goto_slot.store(s + 1, std::memory_order_release);
       }
     }

@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: MIT
  *
- * Detroit Frame Capture (Dec 3 2026; author: "id like you to be able to judge the entire image so you can see
+ * Detroit Frame Capture (Dec 3 2026; the author: "id like you to be able to judge the entire image so you can see
  * flickering or irregularities"). A test tool: captures a run of consecutive frames of the game's final image (the
  * back buffer at the generic present event, before ReShade's overlay; real frames, not frame-generation ones) and
  * writes pictures and a report someone can judge without watching the game:
@@ -181,7 +181,7 @@ struct Job {
   std::uint64_t brief_sparks = 0u, brief_specks = 0u, steady_sparks = 0u, steady_specks = 0u;
   std::uint64_t undecided_sparks = 0u, undecided_specks = 0u, unjudged = 0u;
   double analysis_ms = 0.0, compensation_ms = 0.0;  // summed over the frames (AddFrame, and its turn measurement + pass)
-  // "flash=1" (Dec 4 2026; author: RT reflections flash on Connor's jacket in a cutscene): every frame is kept for the
+  // "flash=1" (Dec 4 2026; the author: RT reflections flash on Connor's jacket in a cutscene): every frame is kept for the
   // close-ups, the 32 px blocks' mean brightness of the last 3 frames (frame n in [n % 3]) is compared, and the
   // strongest one-frame flashes are kept as before / flash / after close-ups (flash-NN.png).
   bool flash = false;
@@ -201,7 +201,7 @@ inline std::uint32_t g_pending_frames = 0u;
 inline std::string g_pending_note;
 inline float g_pending_pan = 0.f;
 inline float g_pending_strafe = 0.f;
-// "cutto=N" / "cutat=F" (Dec 4 2026; author: RT GI's "Lighting shifts" at camera cuts): after recorded frame F (default
+// "cutto=N" / "cutat=F" (Dec 4 2026; the author: RT GI's "Lighting shifts" at camera cuts): after recorded frame F (default
 // 10), move the frozen camera to saved position N (camera_freeze.hpp slots 1-3): a camera cut inside the recording.
 inline int g_cut_slot = 0;
 inline std::uint32_t g_cut_at = 10u;

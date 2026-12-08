@@ -853,7 +853,7 @@ void main() {
       vec3 rebuilt;
       if (RebuiltViewNormal(pix, rebuilt)) {
         normal = rebuilt;
-        // Dec 2 2026 (author: "should reflections be using normal map information too?"): the game writes its
+        // Dec 2 2026 (the author: "should reflections be using normal map information too?"): the game writes its
         // normal-mapped normal for almost every pixel, flagged or not. Where it roughly agrees with the depth-built
         // one (the GI's and contact shadows' rule since the merge: dot > 0.3) it is used, so these reflections get
         // the surface detail (grooves, bumps, grain); elsewhere the depth-built normal stays.

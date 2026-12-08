@@ -145,6 +145,9 @@ const float kLampSmoothFrames = 4.0;
 // same events showed as white flicker ("now im noticing white flickering"). Fading is limited too now, by u.sun.w
 // (RtPocShadowFade, 0.25; 1 = free).
 const float kDarkeningGrowth = 0.25;
+// RT sun smoothing (filter bit 2, Dec 7 2026): the share of this frame's darkening in the blend with last frame's
+// (reprojected and depth-tested by the history pass): 0.5 halves the one-ray-per-pixel noise at about one frame of lag.
+const float kRtSunBlend = 0.5;
 
 // Detroit's reverse-Z depth: view distance = near / (depth + depth_c); sky = 0.
 // Detroit's images are stored bottom-up: row 0 is the bottom of the view.
@@ -239,6 +242,9 @@ float SunVisibility(vec3 p, vec3 n) {
   // everywhere), so the whole mask darkened on top of the game's own shadows for that frame: the author's park picture,
   // "a big shadow popped in for a second on the ground".
   if (u.shadow_info.x < 0.5) return 0.0;
+  // Dec 8 2026, the RT sun shadow takeover test (shadow_info.x = 2): the game's materials no longer see their sun
+  // shadow maps (they read "lit"), so neither does this pass: the RT mask alone takes the sun away.
+  if (u.shadow_info.x > 1.5) return 1.0;
   const float view_distance = p.z;
   // The game's cascade choice: how many of _vfCascadeParams[1..6].x it exceeds.
   int cascade = 0;
@@ -443,7 +449,7 @@ void main() {
 
   const int view = int(u.apply.y + 0.5);
   const vec4 scene = imageLoad(SceneColorRW, pixel);
-  // The game's glass show-through (Dec 5 2026, author: "RT GI is rendering through glass" / "make sure all features handle
+  // The game's glass show-through (Dec 5 2026, the author: "RT GI is rendering through glass" / "make sure all features handle
   // glass properly"): the game's transparency composite (0x20593E9D, wip\upscaler-2026-12-03) writes
   // Output = glass light + opaque x a, with a (the glass transmittance, 1 = no glass) from its transparency layer. The
   // image this pass reads has alpha 1 everywhere, so the layer itself is copied (glass_copy::TakeLayer; cluster_params.w
@@ -565,7 +571,11 @@ void main() {
       // map still gates it (indoors under lamps: the sun does not reach, nothing is darkened).
       const float direct_share = split.a / max(split.a + indirect, 1e-6);
       sun_map = SunVisibility(p, surface);
-      sun_share = direct_share * sun_map;
+      // Dec 7 2026 late (the author: "outlines of shadows ... that don't blend properly with the shadow"): split.a is the
+      // game's direct light AFTER its own shadow, so in the game's soft shadow edge it is already part-dimmed; scaling
+      // it by the map again took away too little there and left a light rim around our shadows. The map now only
+      // gates (no sun at all = nothing to take away), with a short ramp so the gate itself shows no edge.
+      sun_share = direct_share * smoothstep(0.0, 0.15, sun_map);
       visibility = sun_share;  // (shown by the Sun Visibility view in its place)
     }
     if (!(sun_share >= 0.0)) {
@@ -594,7 +604,7 @@ void main() {
     // "unknown"); the material info there is the surface behind the skin, so it stays unread (info = 0: no zone test).
     const bool skin_split = split.a < -1.0 && all(greaterThanEqual(split.rgb, vec3(0.0)));
     if (skin_split) CountExtra(counted, 12u);
-    // Not on skin since the Dec 3 2026 morning test (author: "shadow flicker on face in the elevator", "and in main
+    // Not on skin since the Dec 3 2026 morning test (the author: "shadow flicker on face in the elevator", "and in main
     // menu"; his screenshot: a hard, angular shadow from Chloe's nose across her cheek, changing every frame). A lamp ray
     // of the Length setting (Long: 120 pixels) crosses half a face in a close-up, so the nose "blocks" a lamp over the
     // whole cheek; the game's own close-up character shadows already shadow its lights there (our share estimate does
@@ -761,7 +771,7 @@ void main() {
     if (!isnan(h.y) && h.y >= 0.0) {
       const float last = min(h.y, 1.0);
       if ((filter_modes & 2) != 0) {
-        // Lamp Shadows' smoothing (Dec 3 2026; author: lamp shadows flickered on thin edges while the camera moved): the
+        // Lamp Shadows' smoothing (Dec 3 2026; the author: lamp shadows flickered on thin edges while the camera moved): the
         // lamps' part blends with last frame's at this point (reprojected, depth-tested by the history pass), as an
         // exponential average over about kLampSmoothFrames; the rest (the sun's) is left to the Flicker Filter below.
         const float other = clamp(darkening - lamp_dark, 0.0, darkening);
@@ -769,6 +779,7 @@ void main() {
         const float lamps_last = max(last - other, 0.0);
         darkening = other + mix(lamps_last, lamps_now, 1.0 / kLampSmoothFrames);
       }
+      if ((filter_modes & 4) != 0 && u.normal_info.z >= 0.0) darkening = mix(last, darkening, kRtSunBlend);
       if ((filter_modes & 1) != 0) {
         // Flicker filter, second step: within kDarkeningGrowth more and u.sun.w less than last frame here.
         // normal_info.z negative: hold (the sun jumped this frame, likely another camera's capture): last frame's.

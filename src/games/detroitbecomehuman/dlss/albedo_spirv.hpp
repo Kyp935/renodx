@@ -329,7 +329,7 @@ enum TypeKind : std::uint8_t { kTypeOther = 0, kTypeFloat, kTypeVector, kTypeStr
   return r;
 }
 
-// ---- The game's lighting split (Dec 2 2026 evening, author: "lets do all of them") ------------------------
+// ---- The game's lighting split (Dec 2 2026 evening, the author: "lets do all of them") ------------------------
 // A non-skin material shader writes Location 0 = DIRECT + INDIRECT (0xD5A99586, decompiled):
 //   _15074 = mix(vec3(0), DIRECT, vec3(1 - AO * _fAmbiantOcclusionDirectIntensity))
 //          + mix(vec3(0), (GI * _fGIIntensity) * ((ALBEDO * fresnel) * 1.0), vec3(1 - AO * _fAmbiantOcclusionIndirectIntensity))

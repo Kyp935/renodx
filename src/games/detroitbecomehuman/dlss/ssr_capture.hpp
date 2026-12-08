@@ -98,6 +98,7 @@ struct TableHandleHash {
 struct __declspec(uuid("3f1c9a52-6d0e-4b7a-9a41-5b7d2c0e8a13")) DeviceData {
   std::shared_mutex mutex;
   std::unordered_map<std::uint64_t, Table, TableHandleHash> tables;
+  std::size_t next_growth_log = 1024u;  // NoteTableGrowth (test builds)
 };
 
 inline std::atomic_uint32_t log_count = 0u;
@@ -129,6 +130,17 @@ inline void ClearDenoiseTrace() {
 
 inline void Log(reshade::log::level level, const std::string& message) {
   reshade::log::message(level, ("Detroit SSR probe: " + message).c_str());
+}
+
+// Test builds (Dec 7 2026, review leftover "descriptor-table maps never shrink"): ReShade has no event for the game
+// freeing descriptor sets, so entries are never removed. Vulkan reuses a freed set's handle, so the map should level
+// off at the most sets alive at once. A log line each time the map doubles (from 1024) shows whether it does.
+inline void NoteTableGrowth(DeviceData* data) {
+  if constexpr (!renodx::games::detroitbecomehuman::kTestLogs) return;
+  if (data->tables.size() < data->next_growth_log) return;
+  data->next_growth_log *= 2u;
+  Log(reshade::log::level::info,
+      std::format("descriptor table map grew to {} entries (test build; logged at each doubling).", data->tables.size()));
 }
 
 // Publishes the denoiser state for the overlay and logs each change (capped).
@@ -284,6 +296,7 @@ inline bool OnUpdateTables(
     }
     cached->slots[*index] = ReadSlot(device, update);
   }
+  NoteTableGrowth(data);
   return false;
 }
 
@@ -314,6 +327,7 @@ inline bool OnCopyTables(
     if (found != data->tables.end()) slot = found->second.slots[*src];
     data->tables[copy.dest_table.handle].slots[*dst] = slot;
   }
+  NoteTableGrowth(data);
   return false;
 }
 
@@ -398,7 +412,7 @@ struct RayMarchCallback {
     if (const int rt_view = dlss::rt_poc::ReflectionPassView(); rt_view != 0) {
       return RtFrame(context, device, rt_view, dlss::sssr::g_replace.load(std::memory_order_relaxed));
     }
-    // Reflections Shown = Game's Own with RT GI, RTAO or RT shadows on (Dec 4 2026, author: "all features need to run
+    // Reflections Shown = Game's Own with RT GI, RTAO or RT shadows on (Dec 4 2026, the author: "all features need to run
     // independent of each other"): the reflections as below, plus the RT pass as a support pass (rt_mode 3).
     if (dlss::rt_poc::RtSupportPassWanted()) {
       return SupportFrame(context, device, dlss::sssr::g_replace.load(std::memory_order_relaxed));
@@ -532,7 +546,7 @@ struct RayMarchCallback {
       float game_view[16];
       float game_inv_view[16];
 #ifdef DETROIT_RT_POC
-      // RT builds (Dec 4 2026, author: reflections "pop in/out", "everywhere"): of the matching snapshots, the one that
+      // RT builds (Dec 4 2026, the author: reflections "pop in/out", "everywhere"): of the matching snapshots, the one that
       // is the chained camera wins. With a still camera the game's other views that hold still match too; the newest
       // was another view's camera on about a third of the frames at his glass wall (35-44 "jumps" per 5 s, frozen and
       // paused), and each moved the remembered scenery away for a frame.
@@ -1408,7 +1422,7 @@ struct TemporalCallback {
     // The game's reflection reset (read above): our denoiser drops its history too.
     bool denoiser_reset = game_cut;
 #ifdef DETROIT_RT_POC
-    // Dec 4 2026 night (author: after a camera switch with Ctrl, "areas of the room darken for a second before fixing
+    // Dec 4 2026 night (the author: after a camera switch with Ctrl, "areas of the room darken for a second before fixing
     // themselves"): the camera check confirms a jump only on the frame after the cut (UpdateCacheCamera, "a real cut
     // waits one frame"), so at the frame where the game dropped its reflection history the RT world camera had not
     // moved yet ("kept its history at 7 (no jump); moved at most 0.0 cm" for 7 Ctrl cuts in 5 s) and the old view's
@@ -1444,7 +1458,7 @@ struct TemporalCallback {
       rt_reset_wait_frames = 0u;
     }
 #endif
-    // The SSSR denoiser the same way (Dec 5 2026, author: "can we change the reflection reset to be the same way?"):
+    // The SSSR denoiser the same way (Dec 5 2026, the author: "can we change the reflection reset to be the same way?"):
     // the game drops its reflection history while walking with the camera barely moving, and each drop restarted the
     // denoiser and the reflection cache (a few noisy frames). When the DLSS / FSR evaluation tracks the frame's own
     // camera (sssr_state.hpp g_frame_*_ms; it runs after this pass, so it reports the frame before), the restart waits

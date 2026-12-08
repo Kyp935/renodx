@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: MIT
  *
- * GPU crash reporter (test build only; Dec 5 2026, author: "Build crash reporter", after the Eden Club crash at
+ * GPU crash reporter (test build only; Dec 5 2026, the author: "Build crash reporter", after the Eden Club crash at
  * 12:52: no dump, the log ended with ReShade's "Failed to submit immediate command list!", ~2 s after the game swapped
  * scenes, i.e. a GPU fault or hang ended by Windows' 2-second GPU timeout).
  *

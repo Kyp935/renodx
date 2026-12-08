@@ -274,7 +274,7 @@ vec3 SanitizePsychoVDisplay(vec3 color, float psychov_peak)
     return display;
 }
 
-// SDR support (Dec 5 2026; author: "what if i want SDR users to be able to use those effects?"). The game uses this
+// SDR support (Dec 5 2026; the author: "what if i want SDR users to be able to use those effects?"). The game uses this
 // same composite in SDR; the tone mapper, the colour sliders and the DGI looks used to run only with HDR output. In SDR
 // they now run too, tone-mapped to SDR white (peak = game white, the usual RenoDX SDR rule) and written to the same
 // gamma-2.2 image the game shows, without the Game Brightness scale (SDR white is the screen's white). With every
@@ -527,7 +527,7 @@ void main()
             RENODX_TONE_MAP_HIGHLIGHT_SATURATION != 1.0 ||
             RENODX_TONE_MAP_BLOWOUT != 0.0 ||
             RENODX_TONE_MAP_FLARE != 0.0);
-        // SDR with the Vanilla tone mapper (Dec 5 2026; author: "even changing one percent changes the image
+        // SDR with the Vanilla tone mapper (Dec 5 2026; the author: "even changing one percent changes the image
         // drastically"): Vanilla rebuilds the game's grade without its SDR roll-off, for an HDR screen to show the
         // highlights; on an SDR screen they clip, so any slider jumped the picture. Here the sliders and the scene
         // looks work on the game's own SDR picture instead (linear, from its gamma-2.2 image), so 1 % is 1 %. The

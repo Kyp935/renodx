@@ -7,6 +7,10 @@ yet. For the released source, use `dgi-1.0.1`.
 Changes since 1.0.1:
 - Launcher and `patch-detroit-exe.ps1`: the exe patch for resolution presets below 70% now also supports the Steam
   version (Build 12158144), as well as the Epic version.
+- Launcher: version 1.0.2; "Make bug report" (one zip with ReShade.log, settings and recent crash dumps); a
+  suggested preset from the graphics card's video memory; a note when ray tracing and frame generation may run
+  short of video memory; an icon (`dgi.ico`, built in with `/win32icon` in `build.cmd`) and file version details.
+- NVIDIA DLSS frame generation (`fg_streamline.cpp`, `fg_swapchain.*`): video memory use in its log lines.
 
 It is decoded-brain's RenoDX fork at commit `94a51004` (https://github.com/decoded-brain/renodx) with the DGI changes
 on top. RenoDX is by Carlos Lopez Jr. (clshortfuse) and contributors, MIT licence.

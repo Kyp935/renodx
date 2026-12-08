@@ -177,6 +177,14 @@ PFN_vkGetDeviceProcAddr StreamlineDeviceProcAddr();
 // functions need). VK_NULL_HANDLE before OnDeviceCreated.
 VkPhysicalDevice ApplicationPhysicalDevice();
 
+// Video memory in use and Windows' budget for the game, as one log phrase ("video memory 5.10 GB in use, ...").
+// For NVIDIA DLSS frame generation's summaries (Dec 7 2026: the low-VRAM investigation).
+std::string VideoMemoryText();
+
+// About once a second from NVIDIA DLSS frame generation's present: logs new video memory peaks and going over or back
+// under Windows' budget (the AMD path already does this).
+void CheckVideoMemory();
+
 #else
 
 inline bool InstallBelowReShade(VkLayerDeviceCreateInfo*) { return false; }
@@ -191,6 +199,8 @@ inline std::string StatusText() { return {}; }
 inline bool GeneratingNow() { return false; }
 inline PFN_vkGetDeviceProcAddr StreamlineDeviceProcAddr() { return nullptr; }
 inline VkPhysicalDevice ApplicationPhysicalDevice() { return VK_NULL_HANDLE; }
+inline std::string VideoMemoryText() { return {}; }
+inline void CheckVideoMemory() {}
 
 #endif
 

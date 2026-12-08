@@ -6345,6 +6345,10 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL LowerGetDeviceProcAddr(VkDevice device,
 
 }  // namespace
 
+std::string VideoMemoryText() { return DescribeMemoryUse(QueryMemoryUse()); }
+
+void CheckVideoMemory() { CheckMemoryUse(); }
+
 bool InstallBelowReShade(VkLayerDeviceCreateInfo* link) {
   if (link == nullptr || link->u.pLayerInfo == nullptr
       || link->u.pLayerInfo->pfnNextGetDeviceProcAddr == nullptr

@@ -18,7 +18,16 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Detroit DGI Launcher")]
-[assembly: AssemblyVersion("1.0.1.0")]
+[assembly: AssemblyVersion("1.0.2.0")]
+// The exe's Windows version info (Properties > Details). A bare unsigned exe looks like many malware samples to
+// virus scanners' machine-learning checks (Nexus quarantined 1.0.1 for such hits), so it says what it is (Dec 7 2026).
+// Keep AssemblyFileVersion and AssemblyInformationalVersion equal to AssemblyVersion at each release.
+[assembly: AssemblyFileVersion("1.0.2.0")]
+[assembly: AssemblyInformationalVersion("1.0.2")]
+[assembly: AssemblyProduct("DGI - Detroit Graphical Improvements")]
+[assembly: AssemblyDescription("Detroit DGI Launcher: installs and sets up the DGI graphics mod for Detroit: Become Human")]
+[assembly: AssemblyCompany("Kyp935")]
+[assembly: AssemblyCopyright("Copyright (c) 2026 Kyp935. MIT License.")]
 
 namespace DbhLauncher
 {
@@ -195,6 +204,88 @@ namespace DbhLauncher
         public byte[] OriginalDisplacement;
         public byte[] LoweredDisplacement;
         public long DisplacementOffset { get { return OpcodeOffset + 4; } }
+    }
+
+    // A small zip writer for "Make bug report" (deflate from System.dll, so the build needs no new references).
+    // Plain zip: no zip64, so every entry and the whole file stay under 4 GB (the bug report caps its parts).
+    class SimpleZip : IDisposable
+    {
+        FileStream output;
+        MemoryStream central = new MemoryStream();
+        int count;
+        static uint[] crcTable;
+
+        public SimpleZip(string path)
+        {
+            output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        }
+
+        static uint Crc32(byte[] data)
+        {
+            if (crcTable == null)
+            {
+                uint[] t = new uint[256];
+                for (uint i = 0; i < 256; i++)
+                {
+                    uint c = i;
+                    for (int k = 0; k < 8; k++) c = (c & 1) != 0 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+                    t[i] = c;
+                }
+                crcTable = t;
+            }
+            uint crc = 0xFFFFFFFFu;
+            foreach (byte b in data) crc = crcTable[(crc ^ b) & 0xFF] ^ (crc >> 8);
+            return crc ^ 0xFFFFFFFFu;
+        }
+
+        static void U16(Stream s, int v) { s.WriteByte((byte)v); s.WriteByte((byte)(v >> 8)); }
+        static void U32(Stream s, uint v) { U16(s, (int)(v & 0xFFFF)); U16(s, (int)(v >> 16)); }
+
+        public void Add(string name, byte[] data, DateTime when)
+        {
+            byte[] packed;
+            using (MemoryStream ms = new MemoryStream())
+            {
+                using (System.IO.Compression.DeflateStream d = new System.IO.Compression.DeflateStream(
+                           ms, System.IO.Compression.CompressionMode.Compress, true))
+                    d.Write(data, 0, data.Length);
+                packed = ms.ToArray();
+            }
+            int method = 8;
+            if (packed.Length >= data.Length) { packed = data; method = 0; }   // already compressed: store it
+            uint crc = Crc32(data);
+            byte[] nameBytes = Encoding.UTF8.GetBytes(name);
+            if (when.Year < 1980) when = new DateTime(1980, 1, 1);
+            int dosTime = (when.Hour << 11) | (when.Minute << 5) | (when.Second / 2);
+            int dosDate = ((when.Year - 1980) << 9) | (when.Month << 5) | when.Day;
+            uint offset = (uint)output.Position;
+
+            U32(output, 0x04034b50); U16(output, 20); U16(output, 0x0800); U16(output, method);
+            U16(output, dosTime); U16(output, dosDate); U32(output, crc);
+            U32(output, (uint)packed.Length); U32(output, (uint)data.Length);
+            U16(output, nameBytes.Length); U16(output, 0);
+            output.Write(nameBytes, 0, nameBytes.Length);
+            output.Write(packed, 0, packed.Length);
+
+            U32(central, 0x02014b50); U16(central, 20); U16(central, 20); U16(central, 0x0800); U16(central, method);
+            U16(central, dosTime); U16(central, dosDate); U32(central, crc);
+            U32(central, (uint)packed.Length); U32(central, (uint)data.Length);
+            U16(central, nameBytes.Length); U16(central, 0); U16(central, 0); U16(central, 0); U16(central, 0);
+            U32(central, 0); U32(central, offset);
+            central.Write(nameBytes, 0, nameBytes.Length);
+            count++;
+        }
+
+        public void Dispose()
+        {
+            if (output == null) return;
+            uint start = (uint)output.Position;
+            central.WriteTo(output);
+            U32(output, 0x06054b50); U16(output, 0); U16(output, 0); U16(output, count); U16(output, count);
+            U32(output, (uint)central.Length); U32(output, start); U16(output, 0);
+            output.Dispose();
+            output = null;
+        }
     }
 
     // ====================================================================== theme
@@ -1985,6 +2076,25 @@ namespace DbhLauncher
             return "No GPU with ray tracing was found (" + string.Join(", ", gpus.ToArray()) +
                 "). Ray tracing needs an NVIDIA RTX, AMD RX 6000 or newer, or Intel Arc card; without one the game starts without it.";
         }
+        // Video memory of the graphics card in GB (read once; 0 = unknown).
+        double gpuMemoryGb = -1;
+
+        // Ray tracing together with frame generation on a card with less than 10 GB (Dec 7 2026). On the author's 8 GB
+        // RTX 4060 at 3440x1440 DLSS frame generation ran out of video memory after ~30 min (Dec 5) and switched itself
+        // off for the session. Only a note; nothing is changed. Shown on the Ray Tracing and Upscaling pages.
+        string RtMemoryNotice()
+        {
+            if (!RtWanted() || FrameGenerationValue() == 0) return "";
+            if (gpuMemoryGb < 0)
+            {
+                string unused;
+                gpuMemoryGb = GetGpuMemory(out unused) / (1024.0 * 1024.0 * 1024.0);
+            }
+            if (gpuMemoryGb <= 0 || gpuMemoryGb >= 9.5) return "";
+            return "Your graphics card has " + Math.Round(gpuMemoryGb) + " GB of video memory. Ray tracing together with frame generation " +
+                "may run out of it after a long session; frame generation then switches itself off until the game restarts.";
+        }
+
         // NVIDIA DLSS frame generation: NVIDIA's Streamline files. Never shipped with the mod;
         // the user copies them into the game folder from bin\x64 of NVIDIA's Streamline SDK.
         static readonly string[] NvidiaFrameGenerationDlls = new string[] {
@@ -2159,6 +2269,11 @@ namespace DbhLauncher
         Choice cmbPreset;
         FlatButton btnPresetApply, btnPresetSave, btnPresetUpdate, btnPresetDelete;
         Label lblPresetInfo, lblPresetCurrent;
+        // The built-in preset suggested for this PC (index into PresetStore.BuiltInNames, -1 = none) and why.
+        int suggestedPreset = -1;
+        string suggestedWhy = "";
+        Label lblPresetSuggested;
+        FlatButton btnPresetSuggested;
         Row lastRow;
         Button btnShortcut;
         bool defaultsReady;
@@ -2690,6 +2805,9 @@ namespace DbhLauncher
             btnDiag = MakeButton(flow, "Copy diagnostics", BtnKind.Normal);
             btnDiag.Click += delegate { CopyDiagnostics(); };
             tips.SetToolTip(btnDiag, "Copies the versions, your settings and the key lines of ReShade.log to the clipboard, ready to paste into a bug report.");
+            Button bugReport = MakeButton(flow, "Make bug report", BtnKind.Normal);
+            bugReport.Click += delegate { MakeBugReport(); };
+            tips.SetToolTip(bugReport, "Saves one zip on your desktop with ReShade.log, your settings and recent crash files. Attach it to your bug report. Nothing is sent anywhere.");
             btnShortcut = MakeButton(flow, "Add desktop shortcut", BtnKind.Normal);
             btnShortcut.Click += delegate { AddDesktopShortcut(); };
             tips.SetToolTip(btnShortcut, "Puts a Detroit DGI Launcher shortcut on your desktop.");
@@ -2810,6 +2928,34 @@ namespace DbhLauncher
             btnPresetApply = AddButtonRow("", "Apply preset", BtnKind.Tint);
             btnPresetApply.Click += delegate { ApplyPreset(); };
             tips.SetToolTip(btnPresetApply, "Loads the selected preset into every setting on the Upscaling, Global Illumination, Reflections and Ambient Occlusion pages.");
+            // Suggested preset (Dec 7 2026): from the graphics card's video memory, its name and the screen size.
+            // Only a suggestion; nothing changes until the player applies it.
+            suggestedPreset = SuggestPreset(out suggestedWhy);
+            Panel sugRow = AddRow("Suggested for your PC", false, null);
+            lblPresetSuggested = new Label();
+            lblPresetSuggested.AutoSize = false;
+            lblPresetSuggested.SetBounds(S(222), 0, S(480), S(34));
+            lblPresetSuggested.Anchor = AnchorStyles.Left | AnchorStyles.Top | AnchorStyles.Right;
+            lblPresetSuggested.TextAlign = ContentAlignment.MiddleLeft;
+            lblPresetSuggested.BackColor = Color.Transparent;
+            lblPresetSuggested.Tag = "text";
+            lblPresetSuggested.ForeColor = Theme.Text;
+            lblPresetSuggested.Text = suggestedPreset >= 0
+                ? PresetStore.BuiltInNames[suggestedPreset] + " (" + suggestedWhy + ")"
+                : "None (" + suggestedWhy + ")";
+            sugRow.Controls.Add(lblPresetSuggested);
+            string sugTip = "Picked from your graphics card's video memory: under 6 GB Performance, 6-8 GB Balanced, 10 GB or more Quality; " +
+                "Max only for the strongest cards (RTX 4080 / 4090 / 5080 / 5090, RX 7900 XT / XTX, RX 9070 XT). " +
+                "A 4K screen gets one step lower. Ray tracing and frame generation are not part of presets.";
+            tips.SetToolTip(lblPresetSuggested, sugTip);
+            btnPresetSuggested = AddButtonRow("", "Use suggested preset", BtnKind.Normal);
+            btnPresetSuggested.Click += delegate
+            {
+                if (suggestedPreset < 0) return;
+                cmbPreset.SelectedIndex = suggestedPreset + 1;
+                ApplyPreset();
+            };
+            tips.SetToolTip(btnPresetSuggested, "Selects the suggested preset and applies it. " + sugTip);
             btnPresetSave = AddButtonRow("", "Save current settings as new preset...", BtnKind.Normal);
             btnPresetSave.Click += delegate { SavePresetNew(); };
             btnPresetUpdate = AddButtonRow("", "Update selected preset with current settings", BtnKind.Normal);
@@ -3108,6 +3254,7 @@ namespace DbhLauncher
             AddPageFooter("Ray Tracing", ResetRtControls,
                 delegate { return (RtWanted() && !File.Exists(RtAddonSource())) ? "The ray-tracing version of the mod is missing from the launcher's mod\\rt folder, so ray tracing can't start. Unzip the whole DGI download again." : ""; },
                 delegate { return RtWanted() ? RtGpuNotice() : ""; },
+                RtMemoryNotice,
                 delegate { return (RtWanted() && modDisabled) ? "The mod is turned off (Game page), so ray tracing won't run." : ""; },
                 delegate
                 {
@@ -3518,10 +3665,17 @@ namespace DbhLauncher
             surfaceRow.Controls.Add(cmbSurface);
 
             Block secNew = AddBlock("What's new", "", false);
-            secNew.FixedHeight = S(410);
-            Label whatsNew = AddLabelTo(secNew.Card, "", "dim", 18, 48, 660, 350);
+            secNew.FixedHeight = S(570);
+            Label whatsNew = AddLabelTo(secNew.Card, "", "dim", 18, 48, 660, 510);
             whatsNew.TextAlign = ContentAlignment.TopLeft;
             whatsNew.Text =
+                "Version 1.0.2 - launcher and Steam\r\n" +
+                "Steam: the exe patch for render scales below 70% now also works on the Steam version (new: please report problems).\r\n" +
+                "Presets page: a suggested preset for your PC, picked from your graphics card's video memory.\r\n" +
+                "Game page: Make bug report saves one zip with the log, your settings and crash files for a bug report.\r\n" +
+                "Ray tracing: a note when your card's video memory may run short with ray tracing and frame generation.\r\n" +
+                "The launcher has its own icon and file details.\r\n" +
+                "\r\n" +
                 "Version 1.0.1 - fixes\r\n" +
                 "Depth of field: Clean and Cinematic no longer blur the background while you walk around.\r\n" +
                 "Ultrawide: the date cards and on-screen prompts are no longer cut off at the top and bottom.\r\n" +
@@ -3573,6 +3727,7 @@ namespace DbhLauncher
             CaptureDefaults();
 
             RefreshPresetList("");
+            PreselectSuggestedIfFresh();
             contentHost.SizeChanged += delegate { Relayout(); };
             int lastPage = ToInt(Ini.Get(configPath, "Launcher", "LastPage", "0"), 0);
             ShowPage((lastPage >= 0 && lastPage < pages.Count) ? lastPage : 0);
@@ -3717,6 +3872,7 @@ namespace DbhLauncher
             btnPresetDelete.Enabled = custom;
             btnPresetExport.Enabled = ok;
             btnPresetImport.Enabled = true;
+            if (btnPresetSuggested != null) btnPresetSuggested.Enabled = ok && suggestedPreset >= 0;
             if (lblPresetCurrent != null)
             {
                 if (!ok) lblPresetCurrent.Text = "";
@@ -4050,6 +4206,7 @@ namespace DbhLauncher
             AddPageFooter("Upscaling", ResetUpscaleControls,
                 delegate { return (!chkUpscale.Checked && cmbScale.SelectedIndex > 1) ? "Upscaling is off, so the quality preset above is not applied." : ""; },
                 delegate { return (chkFg.Checked && !chkUpscale.Checked) ? "Frame generation needs DLSS / FSR upscaling on. Without it, frame generation stays off." : ""; },
+                RtMemoryNotice,
                 delegate
                 {
                     return (FrameGenerationValue() == 1 && IsGameFolder(txtFolder.Text)
@@ -5450,6 +5607,20 @@ namespace DbhLauncher
             LoadGameOptions();
             loading = was;
             UpdateModified();
+            PreselectSuggestedIfFresh();
+        }
+
+        // A fresh install (no DGI quality settings in ReShade.ini yet) shows the suggested preset in the Presets list;
+        // it is applied only when the player clicks Apply (Dec 7 2026). Existing settings: the list is left alone.
+        void PreselectSuggestedIfFresh()
+        {
+            if (cmbPreset == null || suggestedPreset < 0 || !IsGameFolder(txtFolder.Text)) return;
+            if (Ini.Get(ReShadeIni, Section, "SSGIQuality", null) != null
+                || Ini.Get(ReShadeIni, Section, "ResolutionScalePreset", null) != null) return;
+            if (cmbPreset.SelectedIndex == suggestedPreset + 1) return;
+            cmbPreset.SelectedIndex = suggestedPreset + 1;
+            cmbPreset.Invalidate();
+            UpdatePresetButtons();
         }
 
         void OnSettingChanged()
@@ -6000,6 +6171,95 @@ namespace DbhLauncher
             return false;
         }
 
+        // The graphics card with the most video memory (the game's card on PCs with integrated graphics too), from the
+        // display drivers' registry keys: HardwareInformation.qwMemorySize (64-bit, newer drivers) or .MemorySize
+        // (32-bit, may be binary). 0 bytes when unknown.
+        static long GetGpuMemory(out string gpuName)
+        {
+            gpuName = "";
+            long best = 0;
+            try
+            {
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(
+                    @"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"))
+                {
+                    if (key == null) return 0;
+                    foreach (string name in key.GetSubKeyNames())
+                    {
+                        try
+                        {
+                            using (RegistryKey sub = key.OpenSubKey(name))
+                            {
+                                if (sub == null) continue;
+                                long bytes = RegistryNumber(sub.GetValue("HardwareInformation.qwMemorySize"));
+                                if (bytes <= 0) bytes = RegistryNumber(sub.GetValue("HardwareInformation.MemorySize"));
+                                if (bytes <= best) continue;
+                                best = bytes;
+                                gpuName = (sub.GetValue("DriverDesc") as string) ?? "";
+                            }
+                        }
+                        catch (Exception) { }   // "Properties" and other keys a user may not open
+                    }
+                }
+            }
+            catch (Exception) { }
+            return best;
+        }
+
+        static long RegistryNumber(object value)
+        {
+            if (value is long) return (long)value;
+            if (value is int) return (long)(uint)(int)value;
+            byte[] b = value as byte[];
+            if (b == null) return 0;
+            if (b.Length >= 8) return BitConverter.ToInt64(b, 0);
+            if (b.Length >= 4) return (long)BitConverter.ToUInt32(b, 0);
+            return 0;
+        }
+
+        // The strongest cards, which get Max (the author's rules, Dec 7 2026). "RX 7900 XT" also matches the XTX.
+        static readonly string[] MaxPresetGpus = { "RTX 4080", "RTX 4090", "RTX 5080", "RTX 5090", "RX 7900 XT", "RX 9070 XT" };
+
+        // The built-in preset for this PC (index into PresetStore.BuiltInNames: 0 Quality, 1 Balanced, 2 Performance,
+        // 3 Max), or -1 when the video memory is unknown. Rules (the author, Dec 7 2026): under 6 GB Performance, 6-8 GB
+        // Balanced, 10 GB or more Quality; Max only for MaxPresetGpus; a 4K screen one step lower.
+        static int SuggestPreset(out string why)
+        {
+            string gpu;
+            long bytes = GetGpuMemory(out gpu);
+            if (bytes <= 0)
+            {
+                why = "the graphics card's video memory could not be read";
+                return -1;
+            }
+            double gb = bytes / (1024.0 * 1024.0 * 1024.0);
+            Size screen = NativeScreen.Primary();
+            bool is4k;
+            int preset = PresetForPc(gb, gpu, screen, out is4k);
+            why = (gpu.Length > 0 ? gpu + ", " : "") + Math.Round(gb) + " GB, " + screen.Width + "x" + screen.Height +
+                  (is4k ? ", one step lower for 4K" : "");
+            return preset;
+        }
+
+        // The rules alone (testable): video memory in GB, the card's name, the screen in pixels.
+        static int PresetForPc(double gb, string gpu, Size screen, out bool is4k)
+        {
+            // Steps from strongest: 0 Max, 1 Quality, 2 Balanced, 3 Performance.
+            int step = gb < 5.5 ? 3 : gb < 9.5 ? 2 : 1;
+            if (step == 1 && gb >= 11.5)
+                foreach (string m in MaxPresetGpus)
+                    if (gpu.IndexOf(m, StringComparison.OrdinalIgnoreCase) >= 0) { step = 0; break; }
+            is4k = (long)screen.Width * screen.Height >= 3840L * 2160L * 95 / 100;
+            if (is4k && step < 3) step++;
+            switch (step)
+            {
+                case 0: return 3;   // Max
+                case 1: return 0;   // Quality
+                case 2: return 1;   // Balanced
+                default: return 2;  // Performance
+            }
+        }
+
         static bool IsAdmin()
         {
             try
@@ -6347,13 +6607,30 @@ namespace DbhLauncher
         // Collects what is needed for a bug report and puts it on the clipboard.
         void CopyDiagnostics()
         {
-            string folder = txtFolder.Text;
-            StringBuilder sb = new StringBuilder();
             try
+            {
+                Clipboard.SetText(BuildDiagnosticsText(txtFolder.Text));
+                MessageBox.Show(this, "The diagnostics were copied to the clipboard. Paste them into your bug report.", Text);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "Could not collect the diagnostics:\n" + ex.Message, Text);
+            }
+        }
+
+        // The text of "Copy diagnostics" (also diagnostics.txt in the bug report zip).
+        string BuildDiagnosticsText(string folder)
+        {
+            StringBuilder sb = new StringBuilder();
             {
                 sb.AppendLine("Detroit DGI Launcher " + Assembly.GetExecutingAssembly().GetName().Version);
                 sb.AppendLine("Windows: " + Environment.OSVersion.VersionString);
                 sb.AppendLine("GPU: " + string.Join(", ", GetGpuNames().ToArray()));
+                {
+                    string sugWhy;
+                    int sug = SuggestPreset(out sugWhy);
+                    sb.AppendLine("Suggested preset: " + (sug >= 0 ? PresetStore.BuiltInNames[sug] : "none") + " (" + sugWhy + ")");
+                }
                 sb.AppendLine("Game folder: " + folder);
                 AppendDiagnosticExtras(sb);
                 string exe = Path.Combine(folder, "DetroitBecomeHuman.exe");
@@ -6436,13 +6713,163 @@ namespace DbhLauncher
                     int start = Math.Max(0, picked.Count - 40);
                     for (int i = start; i < picked.Count; i++) sb.AppendLine(picked[i]);
                 }
-                Clipboard.SetText(sb.ToString());
-                MessageBox.Show(this, "The diagnostics were copied to the clipboard. Paste them into your bug report.", Text);
+            }
+            return sb.ToString();
+        }
+
+        // "Make bug report": one zip on the desktop with the diagnostics, ReShade.log, the settings files and
+        // recent crash dumps, so a player can attach a single file to a Nexus or GitHub report. Nothing is sent.
+        const long BugReportLogLimit = 8L * 1024 * 1024;     // a longer ReShade.log keeps its start and its end
+        const long BugReportDumpLimit = 64L * 1024 * 1024;   // bigger dumps (full memory dumps) are left out
+        const int BugReportMaxDumps = 5;
+        const int BugReportDumpDays = 3;
+
+        void MakeBugReport()
+        {
+            string folder = txtFolder.Text;
+            if (!IsGameFolder(folder))
+            {
+                MessageBox.Show(this, "Choose the game folder first (Game page).", Text);
+                return;
+            }
+            string zipPath = "";
+            try
+            {
+                string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                if (string.IsNullOrEmpty(desktop) || !Directory.Exists(desktop)) desktop = appDir;
+                zipPath = Path.Combine(desktop, "DGI bug report " + DateTime.Now.ToString("yyyy-MM-dd HHmm") + ".zip");
+                for (int n = 2; File.Exists(zipPath); n++)
+                    zipPath = Path.Combine(desktop, "DGI bug report " + DateTime.Now.ToString("yyyy-MM-dd HHmm") + " (" + n + ").zip");
+
+                StringBuilder notes = new StringBuilder();
+                List<FileInfo> dumps = RecentCrashDumps(folder, notes);
+                string diag;
+                try { diag = BuildDiagnosticsText(folder); }
+                catch (Exception ex) { diag = "Could not collect the diagnostics: " + ex.Message + "\r\n"; }
+
+                using (SimpleZip zip = new SimpleZip(zipPath))
+                {
+                    zip.Add("diagnostics.txt", Encoding.UTF8.GetBytes(
+                        diag + "\r\nBug report made " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") +
+                        (GameRunning() ? " (the game was running)" : "") + "\r\n" + notes.ToString()), DateTime.Now);
+                    AddLogToZip(zip, Path.Combine(folder, "ReShade.log"));
+                    foreach (string name in new string[] { "ReShade.ini", GraphicOptionsFile, WindowInfoFile })
+                        AddFileToZip(zip, Path.Combine(folder, name), "settings/" + name);
+                    AddFileToZip(zip, configPath, "settings/launcher.ini");
+                    foreach (FileInfo d in dumps)
+                        AddFileToZip(zip, d.FullName, "crash dumps/" + d.Name);
+                }
+
+                long size = new FileInfo(zipPath).Length;
+                try { Process.Start("explorer.exe", "/select,\"" + zipPath + "\""); } catch { }
+                MessageBox.Show(this,
+                    "Bug report saved on your desktop:\n" + Path.GetFileName(zipPath) + " (" + (size + 1023) / 1024 + " KB, " +
+                    dumps.Count + " crash dump(s)).\n\n" +
+                    "Attach this file to your bug report and say what you did when the problem happened.\n" +
+                    "It holds the mod's log, your mod and game settings and recent crash files. File paths in it can show your Windows user name.",
+                    Text);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                try { if (zipPath.Length > 0 && File.Exists(zipPath)) File.Delete(zipPath); } catch { }
+                MessageBox.Show(this, "Could not write the bug report to " + zipPath + " (access denied).", Text);
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, "Could not collect the diagnostics:\n" + ex.Message, Text);
+                try { if (zipPath.Length > 0 && File.Exists(zipPath)) File.Delete(zipPath); } catch { }
+                MessageBox.Show(this, "Could not make the bug report:\n" + ex.Message, Text);
             }
+        }
+
+        // Crash dumps of the game from the last few days: Detroit's own (GUID-named .dmp in the game folder) and
+        // Windows' (LocalAppData\CrashDumps). Newest first; very large ones are listed in the notes, not added.
+        List<FileInfo> RecentCrashDumps(string folder, StringBuilder notes)
+        {
+            List<FileInfo> all = new List<FileInfo>();
+            DateTime since = DateTime.Now.AddDays(-BugReportDumpDays);
+            List<string> places = new List<string>();
+            places.Add(folder);
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (!string.IsNullOrEmpty(local)) places.Add(Path.Combine(local, "CrashDumps"));
+            foreach (string place in places)
+            {
+                try
+                {
+                    if (!Directory.Exists(place)) continue;
+                    foreach (string f in Directory.GetFiles(place, "*.dmp", SearchOption.TopDirectoryOnly))
+                    {
+                        FileInfo fi = new FileInfo(f);
+                        if (fi.LastWriteTime < since) continue;
+                        // Windows' folder holds dumps of every program: only the game's.
+                        if (place != folder && fi.Name.IndexOf("DetroitBecomeHuman", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        all.Add(fi);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    notes.AppendLine("Crash dumps in " + place + ": could not list (" + ex.Message + ")");
+                }
+            }
+            all.Sort(delegate(FileInfo a, FileInfo b) { return b.LastWriteTime.CompareTo(a.LastWriteTime); });
+            List<FileInfo> picked = new List<FileInfo>();
+            notes.AppendLine("Crash dumps from the last " + BugReportDumpDays + " days: " + all.Count);
+            foreach (FileInfo fi in all)
+            {
+                string line = "  " + fi.FullName + "  " + fi.LastWriteTime.ToString("yyyy-MM-dd HH:mm:ss") + "  " + fi.Length / 1024 + " KB";
+                if (fi.Length > BugReportDumpLimit) line += "  (too large, not added)";
+                else if (picked.Count >= BugReportMaxDumps) line += "  (older, not added)";
+                else picked.Add(fi);
+                notes.AppendLine(line);
+            }
+            return picked;
+        }
+
+        static byte[] ReadShared(string path, long offset, int count)
+        {
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                fs.Seek(offset, SeekOrigin.Begin);
+                byte[] data = new byte[count];
+                int got = 0;
+                while (got < count)
+                {
+                    int r = fs.Read(data, got, count - got);
+                    if (r <= 0) break;
+                    got += r;
+                }
+                if (got < count) Array.Resize(ref data, got);
+                return data;
+            }
+        }
+
+        static void AddFileToZip(SimpleZip zip, string path, string name)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+            FileInfo fi = new FileInfo(path);
+            zip.Add(name, ReadShared(path, 0, (int)Math.Min(fi.Length, int.MaxValue)), fi.LastWriteTime);
+        }
+
+        // ReShade.log can reach a few MB in a long session; past the limit keep its first 512 KB (the setup lines)
+        // and its last part (where the problem usually is).
+        static void AddLogToZip(SimpleZip zip, string path)
+        {
+            if (!File.Exists(path)) return;
+            FileInfo fi = new FileInfo(path);
+            if (fi.Length <= BugReportLogLimit)
+            {
+                AddFileToZip(zip, path, "ReShade.log");
+                return;
+            }
+            const int head = 512 * 1024;
+            int tail = (int)(BugReportLogLimit - head);
+            byte[] a = ReadShared(path, 0, head);
+            byte[] b = ReadShared(path, fi.Length - tail, tail);
+            byte[] gap = Encoding.UTF8.GetBytes("\r\n\r\n... (" + (fi.Length - head - tail) / 1024 + " KB of the log left out by the launcher) ...\r\n\r\n");
+            byte[] all = new byte[a.Length + gap.Length + b.Length];
+            Buffer.BlockCopy(a, 0, all, 0, a.Length);
+            Buffer.BlockCopy(gap, 0, all, a.Length, gap.Length);
+            Buffer.BlockCopy(b, 0, all, a.Length + gap.Length, b.Length);
+            zip.Add("ReShade.log", all, fi.LastWriteTime);
         }
 
         void LaunchGame()

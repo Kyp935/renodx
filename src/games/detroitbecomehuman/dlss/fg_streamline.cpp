@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "../frame_limiter.hpp"
+#include "fg_swapchain.hpp"  // VideoMemoryText, CheckVideoMemory (Dec 7 2026)
 #include "test_tools.hpp"
 
 namespace renodx::games::detroitbecomehuman::dlss::fg_streamline {
@@ -1320,12 +1321,14 @@ bool NoteResult(const char* call, std::uint64_t id, sl::Result result, DWORD fau
   g_errors_window.fetch_add(1u, std::memory_order_relaxed);
   const std::uint32_t in_row = g_errors_in_row.fetch_add(1u, std::memory_order_relaxed) + 1u;
   if (g_errors_logged.fetch_add(1u, std::memory_order_relaxed) < 20u) {
-    LogWarning(std::format("{} for frame {}: {}{}", call, id, ResultName(result), FaultText(fault)));
+    LogWarning(std::format(
+        "{} for frame {}: {}{}; {}.", call, id, ResultName(result), FaultText(fault), fg_swapchain::VideoMemoryText()));
   }
   if ((fault != 0u || in_row >= 10u) && !g_frame_failed.exchange(true, std::memory_order_acq_rel)) {
     LogError(std::format(
-        "{}; the per-frame calls to Streamline stop for this session (frame generation stays off).",
-        fault != 0u ? "Streamline crashed in a per-frame call" : "10 Streamline errors in a row"));
+        "{}; the per-frame calls to Streamline stop for this session (frame generation stays off); {}.",
+        fault != 0u ? "Streamline crashed in a per-frame call" : "10 Streamline errors in a row",
+        fg_swapchain::VideoMemoryText()));
     SetStatus("NVIDIA DLSS: stopped after Streamline errors (see ReShade.log)");
   }
   return false;
@@ -1689,7 +1692,12 @@ sl::Result GuardedEstimate(
 std::atomic<std::int32_t> g_api_error{0};
 void OnApiError(const sl::APIError& error) {
   std::int32_t expected = 0;
-  (void)g_api_error.compare_exchange_strong(expected, static_cast<std::int32_t>(error.vkRes), std::memory_order_acq_rel);
+  if (g_api_error.compare_exchange_strong(expected, static_cast<std::int32_t>(error.vkRes), std::memory_order_acq_rel)) {
+    // Dec 7 2026 (low-VRAM investigation): which Vulkan error, and how full the card was. -2 is
+    // VK_ERROR_OUT_OF_DEVICE_MEMORY.
+    LogWarning(std::format("Streamline reported Vulkan error {}; frame generation pauses until the next swapchain; {}.",
+                           static_cast<std::int32_t>(error.vkRes), fg_swapchain::VideoMemoryText()));
+  }
 }
 
 constexpr std::uint32_t kOnAfterFreshPresents = 3u;
@@ -1836,7 +1844,8 @@ void SetModeLocked(Switch* state, bool on, const char* reason) {
   if (!ok) {
     if (++state->set_failures >= kStatusFailuresBeforeStop
         && !g_generation_stopped.exchange(true, std::memory_order_acq_rel)) {
-      LogError("DLSS-G refused its options 3 times; frame generation stays off for this session.");
+      LogError(std::format("DLSS-G refused its options 3 times; frame generation stays off for this session; {}.",
+                           fg_swapchain::VideoMemoryText()));
     }
     return;
   }
@@ -2147,7 +2156,9 @@ void BeforePresent(
         }
       } else if (++state.status_failures >= kStatusFailuresBeforeStop
                  && !g_generation_stopped.exchange(true, std::memory_order_acq_rel)) {
-        LogError("DLSS-G reported a problem 3 times; frame generation stays off for this session.");
+        LogError(std::format(
+            "DLSS-G reported a problem 3 times (status 0x{:X}); frame generation stays off for this session; {}.",
+            g_last_status.load(std::memory_order_acquire), fg_swapchain::VideoMemoryText()));
       }
     }
     state.on_run = 0u;
@@ -2257,6 +2268,7 @@ void AfterPresent(std::uint64_t next_id, VkResult present_result) {
         SetStatus(std::format("NVIDIA DLSS frame generation off: {}", state.off_reason));
       }
       state.status_start = now;
+      fg_swapchain::CheckVideoMemory();  // new peaks, over / under budget (Dec 7 2026)
       state.status_fresh = 0u;
       state.status_shown = 0u;
       state.status_on = 0u;
@@ -2277,7 +2289,7 @@ void AfterPresent(std::uint64_t next_id, VkResult present_result) {
   LogInfo(std::format(
       "last {:.1f} s: {} presents, {} frames given inputs, Reflex sleep {:.2f} ms average / {:.2f} ms longest, "
       "{} frame(s) shown by DLSS-G, {} Streamline error(s); threads: inputs {}, present {}; generation on for {} "
-      "present(s), switched on {} / off {} time(s), kept on through {} present(s) without a new frame{}.",
+      "present(s), switched on {} / off {} time(s), kept on through {} present(s) without a new frame{}; {}.",
       seconds,
       summary.presents,
       g_inputs_window.exchange(0u, std::memory_order_relaxed),
@@ -2291,7 +2303,8 @@ void AfterPresent(std::uint64_t next_id, VkResult present_result) {
       switched_on,
       switched_off,
       rode_out,
-      g_ride_out_disabled.load(std::memory_order_acquire) ? " (riding out gaps is off: DLSS-G refused one)" : ""));
+      g_ride_out_disabled.load(std::memory_order_acquire) ? " (riding out gaps is off: DLSS-G refused one)" : "",
+      fg_swapchain::VideoMemoryText()));
   {
     const std::lock_guard lock(g_switch_mutex);
     g_switch.on_presents = 0u;

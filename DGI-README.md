@@ -1,8 +1,7 @@
-# DGI - Detroit Graphical Improvements: work for the next version (not released yet)
+# DGI - Detroit Graphical Improvements 1.0.2
 
-This branch is DGI 1.0.1 (branch `dgi-1.0.1`, the source of the current download on Nexus Mods,
-https://www.nexusmods.com/detroitbecomehuman/mods/159) plus changes for the next version that are not in a download
-yet. For the released source, use `dgi-1.0.1`.
+This branch is the source of DGI 1.0.2 (branch `dgi-1.0.2`; the download is on Nexus Mods,
+https://www.nexusmods.com/detroitbecomehuman/mods/159, and on GitHub, https://github.com/Kyp935/detroit-graphical-improvements/releases).
 
 Changes since 1.0.1:
 - Launcher and `patch-detroit-exe.ps1`: the exe patch for resolution presets below 70% now also supports the Steam
@@ -10,7 +9,15 @@ Changes since 1.0.1:
 - Launcher: version 1.0.2; "Make bug report" (one zip with ReShade.log, settings and recent crash dumps); a
   suggested preset from the graphics card's video memory; a note when ray tracing and frame generation may run
   short of video memory; an icon (`dgi.ico`, built in with `/win32icon` in `build.cmd`) and file version details.
-- NVIDIA DLSS frame generation (`fg_streamline.cpp`, `fg_swapchain.*`): video memory use in its log lines.
+- Frame generation (`fg_streamline.cpp`, `fg_swapchain.*`): after a video memory shortage (or repeated errors) it
+  pauses and tries again once memory is under budget, instead of staying off for the session; video memory use in
+  its log lines.
+- Depth of field (`effects/dof_composite_0xAC7A8193.comp.slang`): foreground pixels use their own near blur as
+  coverage, so sharp background no longer shows through blurred near objects (Enhanced modes).
+- Ray tracing (experimental, `dlss/rt_poc.cpp` and `dlss/shaders/detroit_rt_*`): RT sun shadows let light through
+  glass; remembered off-screen objects no longer darken fences and hills; the sky shows again in RT reflections.
+- Also: shader pipelines prepared at start and kept in a saved cache (`pipeline_disk_cache.hpp`); film grain off
+  while frame generation makes frames.
 
 It is decoded-brain's RenoDX fork at commit `94a51004` (https://github.com/decoded-brain/renodx) with the DGI changes
 on top. RenoDX is by Carlos Lopez Jr. (clshortfuse) and contributors, MIT licence.

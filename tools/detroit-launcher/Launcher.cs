@@ -1,6 +1,6 @@
 // Detroit DGI Launcher
 // Configures the Detroit: Become Human FSR/DLSS RenoDX mod, installs it, patches the
-// Epic exe's 70% resolution-scale minimum and launches the game.
+// Epic or Steam exe's 70% resolution-scale minimum and launches the game.
 // Written for the C# compiler built into Windows (C# 5), so no newer syntax is used.
 
 using System;
@@ -184,6 +184,18 @@ namespace DbhLauncher
     }
 
     enum ExeState { Missing, Unsupported, Original, Patched }
+
+    // One game build the exe patch supports: where its "movss xmm0, [rip+disp32]" that loads the 0.7 minimum
+    // is, and the 4-byte displacement before and after the patch (after = a 0.1 constant in .rdata).
+    class ExeBuild
+    {
+        public string Name;
+        public long Size;
+        public long OpcodeOffset;
+        public byte[] OriginalDisplacement;
+        public byte[] LoweredDisplacement;
+        public long DisplacementOffset { get { return OpcodeOffset + 4; } }
+    }
 
     // ====================================================================== theme
     // All colours live here. Controls read them at paint time, so changing the
@@ -1777,13 +1789,37 @@ namespace DbhLauncher
         [DllImport("dwmapi.dll")]
         static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
 
-        // ---- The Epic exe patch (the same 3-byte change as "Patch Detroit exe.cmd") ----
-        const long ExpectedExeSize = 57782272L;
-        const long OpcodeOffset = 0x15C676L;
-        const long DisplacementOffset = 0x15C67AL;
+        // ---- The exe patch (the same 3-byte change as "Patch Detroit exe.cmd") ----
+        // Steam Build 12158144 (SHA-256 ECF52321...C1CF; added Dec 7 2026, checked byte by byte on a copy, not
+        // tried in game): the same function 0x6A0 bytes earlier, the same 0.7 and 0.1 constants. Its SteamStub
+        // wrapper has module verification and code encryption off (flags 0x6), so changing these bytes is safe.
         static readonly byte[] Opcode = new byte[] { 0xF3, 0x0F, 0x10, 0x05 };
-        static readonly byte[] OriginalDisplacement = new byte[] { 0xCE, 0x0D, 0xD4, 0x01 };  // 0.7
-        static readonly byte[] LoweredDisplacement = new byte[] { 0x02, 0x7C, 0x77, 0x01 };    // 0.1
+        static readonly ExeBuild[] ExeBuilds = new ExeBuild[] {
+            new ExeBuild {
+                Name = "Epic", Size = 57782272L, OpcodeOffset = 0x15C676L,
+                OriginalDisplacement = new byte[] { 0xCE, 0x0D, 0xD4, 0x01 },  // 0.7
+                LoweredDisplacement = new byte[] { 0x02, 0x7C, 0x77, 0x01 }    // 0.1
+            },
+            new ExeBuild {
+                Name = "Steam", Size = 57986328L, OpcodeOffset = 0x15BFD6L,
+                OriginalDisplacement = new byte[] { 0xD6, 0x05, 0xD4, 0x01 },  // 0.7
+                LoweredDisplacement = new byte[] { 0x22, 0x72, 0x77, 0x01 }    // 0.1
+            }
+        };
+
+        // The supported build with this exe's size, or null.
+        static ExeBuild ExeBuildOf(string exe)
+        {
+            try
+            {
+                if (!File.Exists(exe)) return null;
+                long size = new FileInfo(exe).Length;
+                foreach (ExeBuild b in ExeBuilds)
+                    if (b.Size == size) return b;
+            }
+            catch (Exception) { }
+            return null;
+        }
 
         static readonly string[] ModFiles = new string[] {
             "renodx-detroitbecomehuman.addon64",
@@ -5669,18 +5705,14 @@ namespace DbhLauncher
             if (!File.Exists(exe)) return ExeState.Missing;
             try
             {
-                FileInfo info = new FileInfo(exe);
-                if (info.Length != ExpectedExeSize) return ExeState.Unsupported;
-                byte[] code = new byte[8];
-                using (FileStream fs = new FileStream(exe, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                {
-                    fs.Seek(OpcodeOffset, SeekOrigin.Begin);
-                    fs.Read(code, 0, 8);
-                }
+                ExeBuild build = ExeBuildOf(exe);
+                if (build == null) return ExeState.Unsupported;
+                byte[] code = ReadBytesAt(exe, build.OpcodeOffset, 8);
+                if (code == null) return ExeState.Unsupported;
                 for (int i = 0; i < 4; i++)
                     if (code[i] != Opcode[i]) return ExeState.Unsupported;
-                if (Same(code, 4, LoweredDisplacement)) return ExeState.Patched;
-                if (Same(code, 4, OriginalDisplacement)) return ExeState.Original;
+                if (Same(code, 4, build.LoweredDisplacement)) return ExeState.Patched;
+                if (Same(code, 4, build.OriginalDisplacement)) return ExeState.Original;
                 return ExeState.Unsupported;
             }
             catch (Exception)
@@ -5768,13 +5800,14 @@ namespace DbhLauncher
         static bool BackupMatchesPatchedExe(string exe, string backup)
         {
             if (!File.Exists(exe) || !File.Exists(backup)) return false;
-            if (new FileInfo(exe).Length != ExpectedExeSize) return false;
-            byte[] a = ReadBytesAt(exe, OpcodeOffset, 8);
-            byte[] b = ReadBytesAt(backup, OpcodeOffset, 8);
+            ExeBuild build = ExeBuildOf(exe);
+            if (build == null) return false;
+            byte[] a = ReadBytesAt(exe, build.OpcodeOffset, 8);
+            byte[] b = ReadBytesAt(backup, build.OpcodeOffset, 8);
             if (a == null || b == null) return false;
             if (!Same(a, 0, Opcode) || !Same(b, 0, Opcode)) return false;
-            if (!Same(a, 4, LoweredDisplacement) || !Same(b, 4, OriginalDisplacement)) return false;
-            return SameFilesExcept(exe, backup, DisplacementOffset, 4);
+            if (!Same(a, 4, build.LoweredDisplacement) || !Same(b, 4, build.OriginalDisplacement)) return false;
+            return SameFilesExcept(exe, backup, build.DisplacementOffset, 4);
         }
 
         // Puts the original exe back from DetroitBecomeHuman_orig.exe, but only when the backup is the
@@ -5790,7 +5823,8 @@ namespace DbhLauncher
                 return "The game's exe is already the original, so it was left as it is.";
             if (state != ExeState.Patched || !BackupMatchesPatchedExe(exe, backup))
                 return "The exe backup does not match this version of the game (the game was probably updated), so it was not used: " +
-                       "it could break the game. To get the original exe back, use Verify in the Epic Games Launcher.";
+                       "it could break the game. To get the original exe back, use Verify in the Epic Games Launcher " +
+                       "(Steam: Properties > Installed Files > Verify integrity of game files).";
             File.Copy(backup, exe, true);
             restored = true;
             return "The original exe was restored.";
@@ -5821,7 +5855,7 @@ namespace DbhLauncher
                 case ExeState.Patched:
                     lblExe.Text = "Game exe: patched (resolution scale can go below 70%)"; break;
                 case ExeState.Unsupported:
-                    lblExe.Text = "Game exe: not the Epic build this patch supports (patch unavailable)"; break;
+                    lblExe.Text = "Game exe: not a version this patch supports (Epic, or Steam Build 12158144; patch unavailable)"; break;
                 default:
                     lblExe.Text = "Game exe: missing"; break;
             }
@@ -5920,7 +5954,7 @@ namespace DbhLauncher
             else if (!haveReShade)
                 SetBanner("Not ready: ReShade was not found in the game folder. Install ReShade 6.8+ with add-on support (Vulkan).", Color.Firebrick);
             else if (lowScale && state == ExeState.Unsupported)
-                SetBanner("Almost ready: this preset needs the Epic exe patch, which is unavailable for this exe. The game will use 70%.", Color.DarkOrange);
+                SetBanner("Almost ready: this preset needs the exe patch, which is unavailable for this exe. The game will use 70%.", Color.DarkOrange);
             else if (outdated > 0)
                 SetBanner("Ready, but an updated mod build is available. Click \"Install / update mod files\".", Color.DarkOrange);
             else if (lowScale && state == ExeState.Original)
@@ -6222,9 +6256,11 @@ namespace DbhLauncher
             if (state == ExeState.Patched) return true;
             if (state != ExeState.Original)
             {
-                MessageBox.Show(this, "This exe is not the Epic build the patch supports, so nothing was changed.", Text);
+                MessageBox.Show(this, "This exe is not a version the patch supports (Epic, or Steam Build 12158144), so nothing was changed.", Text);
                 return false;
             }
+            ExeBuild build = ExeBuildOf(exe);
+            if (build == null) return false;
             try
             {
                 // The backup is this exe as it is now (the original). One left from an older game version
@@ -6232,8 +6268,8 @@ namespace DbhLauncher
                 if (!SameFiles(exe, backup)) File.Copy(exe, backup, true);
                 using (FileStream fs = new FileStream(exe, FileMode.Open, FileAccess.ReadWrite, FileShare.Read))
                 {
-                    fs.Seek(DisplacementOffset, SeekOrigin.Begin);
-                    fs.Write(LoweredDisplacement, 0, LoweredDisplacement.Length);
+                    fs.Seek(build.DisplacementOffset, SeekOrigin.Begin);
+                    fs.Write(build.LoweredDisplacement, 0, build.LoweredDisplacement.Length);
                 }
             }
             catch (UnauthorizedAccessException)
@@ -6322,7 +6358,9 @@ namespace DbhLauncher
                 AppendDiagnosticExtras(sb);
                 string exe = Path.Combine(folder, "DetroitBecomeHuman.exe");
                 long size = File.Exists(exe) ? new FileInfo(exe).Length : -1L;
-                sb.AppendLine("Exe: " + size + " bytes, patch state " + GetExeState());
+                ExeBuild exeBuild = ExeBuildOf(exe);
+                sb.AppendLine("Exe: " + size + " bytes (" + (exeBuild != null ? exeBuild.Name + " build" : "unknown build") +
+                              "), patch state " + GetExeState());
                 foreach (string name in ModFiles)
                 {
                     string path = Path.Combine(folder, name);

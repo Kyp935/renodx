@@ -27,8 +27,8 @@ What this is
       newer cards
     - Motion blur and colour looks (film print, natural, night vision,
       halation), all at the game's own look by default
-  Works with Steam and Epic copies. (The lower-resolution presets need the
-  Epic exe; the launcher patches it for you.)
+  Works with Steam and Epic copies. (The lower-resolution presets need a
+  patched game exe; the launcher patches it for you.)
 
   Licences and credits are in LICENSE and THIRD_PARTY_NOTICES.md.
 
@@ -58,8 +58,8 @@ Install
   4. Run "Detroit DGI Launcher.exe".
        - It finds the game by itself. If not, click Browse and choose the
          folder that contains DetroitBecomeHuman.exe.
-       - Click "Install / update mod files". On an Epic copy this also patches
-         the game exe so the lower resolution presets work.
+       - Click "Install / update mod files". This also patches the game exe
+         so the lower resolution presets work.
        - If it says access was denied, click Yes to restart the launcher as
          administrator.
 
@@ -91,8 +91,8 @@ Everyday use
     to the clipboard. Paste it into a bug report.
   - "Uninstall mod": removes the mod files and restores the original exe.
     ReShade itself is not touched.
-  - After a game update or an Epic "verify", click "Install / update mod
-    files" again (it patches the exe again if needed).
+  - After a game update or an Epic / Steam "verify", click "Install / update
+    mod files" again (it patches the exe again if needed).
 
 HDR
   - If you use HDR, turn off Windows Auto HDR and NVIDIA RTX HDR so the
@@ -156,7 +156,7 @@ In the game
   - Bloom and film grain are set in the RenoDX tab.
 
 Notes
-  - The exe patch only supports the Epic build. Ultrawide works on Steam and
-    Epic.
+  - The exe patch supports the Epic build and Steam Build 12158144.
+    Ultrawide works on Steam and Epic.
   - If the game crashes, ReShade.log in the game folder shows what the
     upscaler did.

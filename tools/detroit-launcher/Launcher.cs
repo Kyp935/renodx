@@ -2092,7 +2092,7 @@ namespace DbhLauncher
             }
             if (gpuMemoryGb <= 0 || gpuMemoryGb >= 9.5) return "";
             return "Your graphics card has " + Math.Round(gpuMemoryGb) + " GB of video memory. Ray tracing together with frame generation " +
-                "may run out of it after a long session; frame generation then switches itself off until the game restarts.";
+                "may run out of it after a long session; frame generation then pauses and comes back once memory is free again.";
         }
 
         // NVIDIA DLSS frame generation: NVIDIA's Streamline files. Never shipped with the mod;
@@ -6693,6 +6693,7 @@ namespace DbhLauncher
                         "NVIDIA DLSS: Streamline started", "NVIDIA DLSS: GPU ", "supported on this GPU",
                         "device handed to Streamline", "NVIDIA DLSS: after attaching", "NVIDIA DLSS: DLSS-G status",
                         "NVIDIA DLSS stays off", "stays off for this session", "calls to Streamline stop",
+                        "frame generation pauses", "trying frame generation again",
                         // Ray tracing: whether the device got it, and the scene setup.
                         "device created with ray tracing", "device created WITHOUT ray tracing", "reflections: scene ready" };
                     List<string> picked = new List<string>();

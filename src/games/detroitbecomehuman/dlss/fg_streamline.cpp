@@ -1695,13 +1695,26 @@ void OnApiError(const sl::APIError& error) {
   if (g_api_error.compare_exchange_strong(expected, static_cast<std::int32_t>(error.vkRes), std::memory_order_acq_rel)) {
     // Dec 7 2026 (low-VRAM investigation): which Vulkan error, and how full the card was. -2 is
     // VK_ERROR_OUT_OF_DEVICE_MEMORY.
-    LogWarning(std::format("Streamline reported Vulkan error {}; frame generation pauses until the next swapchain; {}.",
+    LogWarning(std::format("Streamline reported Vulkan error {}; frame generation pauses until the next swapchain (-2: "
+                           "or until video memory is back under budget); {}.",
                            static_cast<std::int32_t>(error.vkRes), fg_swapchain::VideoMemoryText()));
   }
 }
 
 constexpr std::uint32_t kOnAfterFreshPresents = 3u;
 constexpr std::uint32_t kStatusFailuresBeforeStop = 3u;
+// Pauses instead of a stop for the session (Dec 8 2026, for 1.0.2). Dec 8 01:57 DLSS-G answered eWarnOutOfVRAM 3 times
+// at 6.66 GB of a 6.63 GB budget, and the 3-strikes rules below kept frame generation off until the game was restarted.
+// Now those rules (and Streamline's Vulkan error -2, out of video memory) pause it: it tries again after
+// kRetryFirstWaitSeconds (doubled each time, at most kRetryLongestWaitSeconds), once video memory is at least 256 MB
+// under Windows' budget (fg_swapchain::VideoMemoryHasRoom). Nothing changes before DLSS-G has had problems.
+constexpr std::uint32_t kRetryFirstWaitSeconds = 15u;
+constexpr std::uint32_t kRetryLongestWaitSeconds = 300u;
+std::chrono::seconds RetryWait(std::uint32_t retries_so_far) {
+  std::uint32_t seconds = kRetryFirstWaitSeconds;
+  for (std::uint32_t i = 0u; i < retries_so_far && seconds < kRetryLongestWaitSeconds; ++i) seconds *= 2u;
+  return std::chrono::seconds(std::min(seconds, kRetryLongestWaitSeconds));
+}
 // Riding out short gaps (Dec 3 2026; review Fix 6; the author picked "Frame gen hitches"). A present without a new frame
 // during play (log: every time the capture learns a new main-view command buffer, its first frame stays native: bursts of
 // ~17 a minute at scene starts) used to switch generation off at once, and on again 3 frames later with a reset: ~100 ms
@@ -1749,6 +1762,15 @@ struct Switch {
   std::uint32_t status_failures = 0u;
   std::uint32_t set_failures = 0u;
   bool vram_logged = false;
+  // A pause after problems (Dec 8 2026; see kRetryFirstWaitSeconds): since when, how often it tried again, and whether
+  // Streamline's out-of-video-memory error is part of it.
+  std::chrono::steady_clock::time_point paused_at = {};
+  std::uint32_t retries = 0u;
+  bool vk_memory_paused = false;
+  // Test build: one faked shortage (fg_swapchain::TestMemoryShortageSeconds): on since, done, refusals left to fake.
+  std::chrono::steady_clock::time_point test_on_since = {};
+  bool test_done = false;
+  std::uint32_t test_refusals = 0u;
   SwapchainInfo swapchain = {};
   std::uint32_t render_width = 0u;
   std::uint32_t render_height = 0u;
@@ -1775,7 +1797,7 @@ Switch g_switch;
 std::atomic<bool> g_nv_on{false};
 std::atomic<std::uint32_t> g_nv_fresh_streak{0u};
 std::atomic<bool> g_nv_blocked{false};
-std::atomic<bool> g_generation_stopped{false};  // bad status kept coming back
+std::atomic<bool> g_generation_stopped{false};  // bad status kept coming back: paused (TryResumeLocked)
 
 bool WindowActive() {
   const auto window = reinterpret_cast<HWND>(g_window.load(std::memory_order_acquire));
@@ -1795,7 +1817,9 @@ bool StatusBad() {
 
 // Why generation must stay off now (nullptr: it may run). Any thread.
 const char* OffReason() {
-  if (g_generation_stopped.load(std::memory_order_acquire)) return "stopped after DLSS-G reported problems";
+  if (g_generation_stopped.load(std::memory_order_acquire)) {
+    return "paused after DLSS-G reported problems (tries again when video memory allows)";
+  }
   if (g_nv_blocked.load(std::memory_order_acquire)) return "a present failed (waiting for a new swapchain)";
   if (g_api_error.load(std::memory_order_acquire) != 0) return "Streamline reported a Vulkan error";
   if (StatusBad()) return "DLSS-G reports a problem";
@@ -1828,7 +1852,12 @@ void SetModeLocked(Switch* state, bool on, const char* reason) {
   const sl::ViewportHandle viewport(0u);
   const sl::DLSSGOptions options = MakeOptions(*state, on);
   DWORD fault = 0u;
-  const sl::Result result = GuardedSetOptions(g_frame_api.dlssg_set_options, viewport, options, &fault);
+  sl::Result result = sl::Result::eWarnOutOfVRAM;
+  if (on && state->test_refusals != 0u) {
+    --state->test_refusals;  // test build: the faked shortage answers as DLSS-G did on Dec 8
+  } else {
+    result = GuardedSetOptions(g_frame_api.dlssg_set_options, viewport, options, &fault);
+  }
   const bool ok = NoteResult("slDLSSGSetOptions", 0u, result, fault);
   LogInfo(std::format(
       "DLSS Frame Generation {} ({}): {}{}; rendering {}x{}, screen {}x{} format {}.",
@@ -1844,8 +1873,11 @@ void SetModeLocked(Switch* state, bool on, const char* reason) {
   if (!ok) {
     if (++state->set_failures >= kStatusFailuresBeforeStop
         && !g_generation_stopped.exchange(true, std::memory_order_acq_rel)) {
-      LogError(std::format("DLSS-G refused its options 3 times; frame generation stays off for this session; {}.",
-                           fg_swapchain::VideoMemoryText()));
+      state->paused_at = std::chrono::steady_clock::now();
+      LogError(std::format(
+          "DLSS-G refused its options 3 times; frame generation pauses and tries again in {} s or later, once video "
+          "memory is under budget; {}.",
+          RetryWait(state->retries).count(), fg_swapchain::VideoMemoryText()));
     }
     return;
   }
@@ -1890,6 +1922,7 @@ void OnSwapchainCreated(const SwapchainInfo& info) {
     g_switch.swapchain = info;
     g_switch.fresh_streak = 0u;
     g_switch.blocked = false;
+    g_switch.vk_memory_paused = false;
     g_switch.off_reason = "new swapchain";
     g_nv_fresh_streak.store(0u, std::memory_order_release);
     g_nv_blocked.store(false, std::memory_order_release);
@@ -2107,6 +2140,32 @@ bool RideOutLocked(std::uint64_t id) {
   return true;
 }
 
+// Ends a pause after problems (see kRetryFirstWaitSeconds) when its wait is over and video memory has room. The present
+// thread, under g_switch_mutex, while generation is off.
+void TryResumeLocked(Switch* state) {
+  const bool stopped = g_generation_stopped.load(std::memory_order_acquire);
+  const bool vk_memory = g_api_error.load(std::memory_order_acquire) == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+  if (!stopped && !vk_memory) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (vk_memory && !state->vk_memory_paused) {
+    state->vk_memory_paused = true;
+    if (!stopped) state->paused_at = now;
+  }
+  if (now - state->paused_at < RetryWait(state->retries)) return;
+  if (!fg_swapchain::VideoMemoryHasRoom()) return;
+  ++state->retries;
+  state->set_failures = 0u;
+  state->status_failures = 0u;
+  if (vk_memory) {
+    std::int32_t expected = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    (void)g_api_error.compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
+    state->vk_memory_paused = false;
+  }
+  g_generation_stopped.store(false, std::memory_order_release);
+  LogWarning(std::format("trying frame generation again after problems (time {}); {}.", state->retries,
+                         fg_swapchain::VideoMemoryText()));
+}
+
 bool WantsResetForNextFrame() {
   if (!InputsActive() || g_nv_on.load(std::memory_order_acquire)) return false;
   return g_nv_fresh_streak.load(std::memory_order_acquire) + 1u >= kOnAfterFreshPresents && OffReason() == nullptr;
@@ -2125,8 +2184,25 @@ void BeforePresent(
   g_nv_fresh_streak.store(state.fresh_streak, std::memory_order_release);
   if (fresh) ++state.status_fresh;
 
+  if (!state.on) TryResumeLocked(&state);  // Dec 8 2026
   const char* reason = OffReason();
   if (state.on) {
+    // Test build: one faked shortage after TestMemoryShortage seconds on: off now, the next 3 tries refused.
+    if (const std::uint32_t test_seconds = fg_swapchain::TestMemoryShortageSeconds();
+        test_seconds != 0u && !state.test_done) {
+      const auto now = std::chrono::steady_clock::now();
+      if (state.test_on_since == std::chrono::steady_clock::time_point{}) {
+        state.test_on_since = now;
+      } else if (now - state.test_on_since >= std::chrono::seconds(test_seconds)) {
+        state.test_done = true;
+        state.test_refusals = kStatusFailuresBeforeStop;
+        LogWarning("test: faking a video memory shortage (DLSS-G refuses to switch on 3 times).");
+        state.on_run = 0u;
+        state.ride_out_streak = 0u;
+        SetModeLocked(&state, false, "test: faked video memory shortage");
+        return;
+      }
+    }
     ++state.on_presents;
     ++state.status_on;
     if (state.since_ride_out < 1000u) ++state.since_ride_out;
@@ -2156,9 +2232,12 @@ void BeforePresent(
         }
       } else if (++state.status_failures >= kStatusFailuresBeforeStop
                  && !g_generation_stopped.exchange(true, std::memory_order_acq_rel)) {
+        state.paused_at = std::chrono::steady_clock::now();
         LogError(std::format(
-            "DLSS-G reported a problem 3 times (status 0x{:X}); frame generation stays off for this session; {}.",
-            g_last_status.load(std::memory_order_acquire), fg_swapchain::VideoMemoryText()));
+            "DLSS-G reported a problem 3 times (status 0x{:X}); frame generation pauses and tries again in {} s or "
+            "later, once video memory is under budget; {}.",
+            g_last_status.load(std::memory_order_acquire), RetryWait(state.retries).count(),
+            fg_swapchain::VideoMemoryText()));
       }
     }
     state.on_run = 0u;

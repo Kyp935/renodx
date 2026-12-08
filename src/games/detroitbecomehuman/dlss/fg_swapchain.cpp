@@ -618,6 +618,11 @@ std::string DescribeMemoryUse(const MemoryUse& use) {
       use.used > use.budget ? ", OVER BUDGET" : "");
 }
 
+// Room for frame generation to try again after it paused (Dec 8 2026): use at least 256 MB under Windows' budget, or
+// unknown. (Dec 8 01:57 DLSS-G went off at 6.66 GB of a 6.63 GB budget; normal play runs ~0.45 GB under it.)
+constexpr std::uint64_t kRetryMemoryRoom = 256ull << 20u;
+bool MemoryHasRoom(const MemoryUse& use) { return !use.valid || use.used + kRetryMemoryRoom <= use.budget; }
+
 // "X.XX GB" or "unknown", for before/after lines.
 std::string DescribeUsed(const MemoryUse& use) {
   return use.valid ? std::format("{:.2f} GB", Gigabytes(use.used)) : std::string("unknown");
@@ -2390,7 +2395,10 @@ struct Generation {
   bool enabled = false;             // generation switched on in AMD's swapchain
   bool present_fresh = false;       // the present in progress has a new prepared frame
   bool reset_next = false;          // the next generated frame must not use older frames
-  bool failed = false;              // AMD calls failed: no more generation on this swapchain
+  bool failed = false;              // AMD calls failed: generation paused (MarkFailedLocked, TryRecoverLocked)
+  bool failed_crash = false;        // ... by a crash inside AMD's code: no more generation on this swapchain
+  std::chrono::steady_clock::time_point failed_at = {};
+  std::uint32_t recoveries = 0u;    // times generation tried again after errors (for this context)
   bool record_order = false;        // fallback: prepared frames count as submitted
   std::uint32_t fresh_in_row = 0u;
   std::uint32_t stale_in_row = 0u;
@@ -2408,6 +2416,51 @@ struct Generation {
 
 std::mutex g_generation_mutex;  // the context, RecordFrame, configure + present, teardown
 Generation g_generation;        // guarded by g_generation_mutex
+// Test build's faked shortage (TestMemoryShortageSeconds); guarded by g_generation_mutex.
+bool g_test_shortage_done = false;
+std::chrono::steady_clock::time_point g_test_on_since = {};
+
+// Errors pause generation instead of ending it for the swapchain (Dec 8 2026, for 1.0.2: frame generation comes back
+// after a video memory shortage). It tries again after kRetryFirstWait (doubled each time, at most kRetryLongestWait),
+// once video memory is back under budget (MemoryHasRoom). A crash inside AMD's code still ends it for the swapchain.
+constexpr std::uint32_t kRetryFirstWaitSeconds = 15u;
+constexpr std::uint32_t kRetryLongestWaitSeconds = 300u;
+std::chrono::seconds RetryWait(std::uint32_t retries_so_far) {
+  std::uint32_t seconds = kRetryFirstWaitSeconds;
+  for (std::uint32_t i = 0u; i < retries_so_far && seconds < kRetryLongestWaitSeconds; ++i) seconds *= 2u;
+  return std::chrono::seconds(std::min(seconds, kRetryLongestWaitSeconds));
+}
+
+// Caller holds g_generation_mutex.
+void MarkFailedLocked(Generation* generation, bool crash) {
+  if (crash) generation->failed_crash = true;
+  if (generation->failed) return;
+  generation->failed = true;
+  generation->failed_at = std::chrono::steady_clock::now();
+}
+
+// The end of an error line: when generation tries again, or that a crash ended it.
+std::string RetryText(const Generation& generation) {
+  if (generation.failed_crash) return "; frame generation is off for this swapchain (a crash in AMD's code)";
+  return std::format("; frame generation pauses and tries again in {} s or later, once video memory is under budget",
+                     RetryWait(generation.recoveries).count());
+}
+
+// A paused generation tries again when the wait is over and video memory has room. Caller holds g_generation_mutex
+// (the present thread, before configuring).
+void TryRecoverLocked(Generation* generation) {
+  if (!generation->failed || generation->failed_crash || generation->context == nullptr) return;
+  if (std::chrono::steady_clock::now() - generation->failed_at < RetryWait(generation->recoveries)) return;
+  const MemoryUse use = QueryMemoryUse();
+  if (!MemoryHasRoom(use)) return;
+  ++generation->recoveries;
+  generation->failed = false;
+  generation->failures_in_row = 0u;
+  generation->fresh_in_row = 0u;  // back on after kEnableAfterFreshFrames new frames
+  generation->reset_next = true;
+  LogWarning(std::format("trying frame generation again after errors (time {}); {}.", generation->recoveries,
+                         DescribeMemoryUse(use)));
+}
 std::atomic<bool> g_generation_ready{false};
 std::atomic<bool> g_submit_seen{false};  // a prepared command buffer was seen at submit
 std::mutex g_pending_mutex;  // g_pending: taken alone (submits) or inside g_generation_mutex
@@ -2554,11 +2607,11 @@ ffxReturnCode_t GenerateFrame(ffxDispatchDescFrameGeneration* params, void* user
     generation->reset_next = true;
     ++generation->failures_in_row;
     if (result == kSehFault || generation->failures_in_row >= kFailuresBeforeStop) {
-      generation->failed = true;
+      MarkFailedLocked(generation, result == kSehFault);
     }
     LogEvent(reshade::log::level::error,
              "generating a frame returned " + DescribeResult(result, fault)
-                 + (generation->failed ? "; frame generation is off for this swapchain." : "."));
+                 + (generation->failed ? RetryText(*generation) + "." : std::string(".")));
     return result;
   }
   generation->failures_in_row = 0u;
@@ -2762,6 +2815,7 @@ void CreateGenerationLocked(Runtime* runtime, const Proxy& proxy) {
   generation.present_fresh = false;
   generation.reset_next = true;
   generation.failed = false;
+  generation.failed_crash = false;
   generation.fresh_in_row = 0u;
   generation.stale_in_row = 0u;
   generation.unsubmitted_presents = 0u;
@@ -2921,6 +2975,21 @@ void ConfigureForPresentLocked(Generation* generation) {
   }
   generation->present_fresh = fresh;
 
+  TryRecoverLocked(generation);  // a pause after errors ends (Dec 8 2026)
+  // Test build: one faked shortage after TestMemoryShortage seconds with generation on.
+  if (const std::uint32_t test_seconds = TestMemoryShortageSeconds(); test_seconds != 0u && !g_test_shortage_done) {
+    const auto now = std::chrono::steady_clock::now();
+    if (!generation->enabled) {
+      g_test_on_since = {};
+    } else if (g_test_on_since == std::chrono::steady_clock::time_point{}) {
+      g_test_on_since = now;
+    } else if (now - g_test_on_since >= std::chrono::seconds(test_seconds)) {
+      g_test_shortage_done = true;
+      MarkFailedLocked(generation, false);
+      LogEvent(reshade::log::level::error,
+               "test: faked video memory shortage" + RetryText(*generation) + ".");
+    }
+  }
   bool enable = generation->enabled;
   if (generation->failed) {
     enable = false;
@@ -2936,11 +3005,11 @@ void ConfigureForPresentLocked(Generation* generation) {
   const auto config = MakeConfig(*generation, enable, hud_less);
   const auto configured = GuardedConfigure(runtime.configure, &generation->context, &config.header, &fault);
   if (configured != FFX_API_RETURN_OK) {
-    generation->failed = true;
+    MarkFailedLocked(generation, configured == kSehFault);
     generation->present_fresh = false;
     LogEvent(reshade::log::level::error,
              "configuring frame generation for a present returned " + DescribeResult(configured, fault)
-                 + "; frame generation is off for this swapchain.");
+                 + RetryText(*generation) + ".");
     if (generation->enabled) {
       const auto off = MakeConfig(*generation, false);
       if (GuardedConfigure(runtime.configure, &generation->context, &off.header, &fault) == FFX_API_RETURN_OK) {
@@ -2984,7 +3053,8 @@ void UpdateWindowsLocked(Generation* generation) {
     const double shown = static_cast<double>(output - window.output_start) / seconds;
     std::string text;
     if (generation->failed) {
-      text = "Off after an error (see ReShade.log)";
+      text = generation->failed_crash ? "Off after an error (see ReShade.log)"
+                                      : "Paused after an error; tries again when video memory allows (see ReShade.log)";
     } else if (generation->enabled) {
       text = std::format("On: {:.0f} fps rendered, {:.0f} fps shown", rendered, shown);
     } else {
@@ -6349,6 +6419,22 @@ std::string VideoMemoryText() { return DescribeMemoryUse(QueryMemoryUse()); }
 
 void CheckVideoMemory() { CheckMemoryUse(); }
 
+bool VideoMemoryHasRoom() { return MemoryHasRoom(QueryMemoryUse()); }
+
+std::uint32_t TestMemoryShortageSeconds() {
+#ifdef DETROIT_TEST_TOOLS
+  static const std::uint32_t seconds = [] {
+    int value = 0;
+    if (!reshade::get_config_value(nullptr, kConfigSection, "TestMemoryShortage", value) || value <= 0) return 0u;
+    LogWarning(std::format("test: a video memory shortage will be faked after {} s of frame generation.", value));
+    return static_cast<std::uint32_t>(value);
+  }();
+  return seconds;
+#else
+  return 0u;
+#endif
+}
+
 bool InstallBelowReShade(VkLayerDeviceCreateInfo* link) {
   if (link == nullptr || link->u.pLayerInfo == nullptr
       || link->u.pLayerInfo->pfnNextGetDeviceProcAddr == nullptr
@@ -6641,10 +6727,12 @@ void RecordFrame(const FrameInputs& inputs) {
   g_last_prepared_frame.store(id, std::memory_order_relaxed);
   if (result != FFX_API_RETURN_OK) {
     ++generation.failures_in_row;
-    if (result == kSehFault || generation.failures_in_row >= kFailuresBeforeStop) generation.failed = true;
+    if (result == kSehFault || generation.failures_in_row >= kFailuresBeforeStop) {
+      MarkFailedLocked(&generation, result == kSehFault);
+    }
     LogEvent(reshade::log::level::error,
              "the frame generation prepare step returned " + DescribeResult(result, fault)
-                 + (generation.failed ? "; frame generation is off for this swapchain." : "."));
+                 + (generation.failed ? RetryText(generation) + "." : std::string(".")));
     return;
   }
   generation.failures_in_row = 0u;

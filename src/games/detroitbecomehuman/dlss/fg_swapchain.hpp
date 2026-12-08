@@ -185,6 +185,14 @@ std::string VideoMemoryText();
 // under Windows' budget (the AMD path already does this).
 void CheckVideoMemory();
 
+// True when video memory use is at least 256 MB under Windows' budget, or unknown (Dec 8 2026). Frame generation that
+// paused after errors (a video memory shortage) tries again only then.
+bool VideoMemoryHasRoom();
+
+// Test build only (0 in a release): ReShade.ini [RENODX_DETROIT_FG] TestMemoryShortage = seconds of frame generation
+// before one faked video memory shortage (Dec 8 2026), to see generation pause and come back. Read once.
+std::uint32_t TestMemoryShortageSeconds();
+
 #else
 
 inline bool InstallBelowReShade(VkLayerDeviceCreateInfo*) { return false; }
@@ -201,6 +209,8 @@ inline PFN_vkGetDeviceProcAddr StreamlineDeviceProcAddr() { return nullptr; }
 inline VkPhysicalDevice ApplicationPhysicalDevice() { return VK_NULL_HANDLE; }
 inline std::string VideoMemoryText() { return {}; }
 inline void CheckVideoMemory() {}
+inline bool VideoMemoryHasRoom() { return true; }
+inline std::uint32_t TestMemoryShortageSeconds() { return 0u; }
 
 #endif
 

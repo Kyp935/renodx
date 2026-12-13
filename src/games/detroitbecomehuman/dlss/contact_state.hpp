@@ -15,6 +15,8 @@
 #include <cstring>
 #include <mutex>
 
+#include "game_frame.hpp"  // band-aid items 15, 18, 20 (Dec 12 2026): the game's frame number
+
 namespace renodx::games::detroitbecomehuman::dlss::contact {
 
 // Uniform buffer shared by detroit_contact_shadows and detroit_contact_apply
@@ -80,10 +82,14 @@ inline std::atomic<int> g_length{1};         // 0 Short, 1 Medium, 2 Long
 // 0 Off, 1 Shadow Mask, 2 Darkening, 3 Edge Mask, 4 Wave Index, 5 Sun Visibility
 inline std::atomic<int> g_debug_view{0};
 // Flicker Filter (Dec 2 2026 merge; the RT build's shadow flicker filter, detroit_contact_history): keeps the shadow
-// mask's history over frames and lets a darkening change by at most kFilterFadeLimit (fade) / 0.25 (grow, in the
-// apply shader) per frame. Off by default (a new feature).
+// mask's history over frames (reprojected, depth-tested, variance-clamped: Microsoft's RTAO temporal supersampling).
+// Off by default (a new feature). kFilterFadeLimit: how much a darkening may change per frame, both ways (the apply
+// shader's u.sun.w). Dec 12 2026 (band-aid item 19, notes\Workflow\Band-aids.md): 1 = no limit. The 0.25 limits were
+// added Dec 2 against one-frame sun outliers from another camera's capture (growth), then against the white flicker
+// that limit itself caused (fade); the outliers' cause was fixed the same day, and the saved logs since count 12 in
+// 2,308 five-second windows. RT builds' ini RtPocShadowFade=0.25 gives the old limit for an A/B.
 inline std::atomic<bool> g_filter{false};
-inline constexpr float kFilterFadeLimit = 0.25f;
+inline constexpr float kFilterFadeLimit = 1.f;
 // 6 Lamp Shadows, 7 AO Bounce / Micro-Shadows (Dec 3 2026), 8 Glass Layer (Shadows Before Glass, Dec 3 2026).
 inline constexpr int kDebugViewCount = 9;
 // RT AO's "Black and White AO" debug view (Dec 5 2026, test builds; the author: "a greyscale ... that shows AO/occlusion"):
@@ -161,6 +167,12 @@ struct Sun {
   // g_shadow_maps_generation when the two views above were looked up (Dec 3 2026 review, item 7): once the game
   // destroys either view or its image, the contact pass binds neither. Whoever copies the views copies this with them.
   std::uint32_t shadow_generation = 0u;
+  // The game frame this capture was made in (Dec 12 2026, band-aid items 15, 18, 20; game_frame.hpp): its shadow-map
+  // views and light buffers were bound by the game in that frame, so by the game's destroy rule (released in frame N,
+  // destroyed at the start of N + 4, after the GPU finished N + 1; notes\Reference\Exe\Exe map.md) DGI work recorded in
+  // that frame or the next may use them. False on exes game_frame does not support (the old time rules then).
+  bool frame_known = false;
+  std::uint32_t capture_frame = 0u;
   // The capture's own camera, _mView (world -> its view space, column-major; research builds, Dec 2 2026 code review):
   // the direction and matrices above are in that camera's view space, which is not always the frame's main camera
   // (the game draws other views of the same size). FrameCameraSun moves them into the frame's camera.
@@ -210,8 +222,60 @@ inline std::atomic<std::uint32_t> g_shadow_maps_generation{0u};
 // only when a feature that binds the game's shadow maps was on then ([renodx-preset1] ContactShadows or AOColorBounce;
 // research builds also RtPoc). Without it the generation never moves and the maps are used as before (no change).
 inline std::atomic<bool> g_shadow_guard{false};
+// Dec 12 2026 (root cause A, notes\Workflow\Band-aids.md items 14-15): the capture takes the game's shadow maps from the
+// last set-1 bind on this command buffer whose set holds them (the layer's NoteGraphicsSetOne). The descriptor census
+// (test run Dec 12 evening) showed that the lookups that met an unrecorded set came only from 9 pipeline layouts that
+// never met a recorded one, and the known ones only from 7 that never met an unrecorded one: other passes' set 1,
+// which never holds the shadow maps. Test builds' "shadowset=0": the last set-1 bind of any draw (the old rule).
+inline std::atomic<bool> g_shadow_set_any_bind{false};
+// Dec 12 2026 (root cause A, second part): a capture made before its command buffer bound any set holding the maps (run 5:
+// all the remaining fallbacks; run 6: 73 % of them see such a bind later on the same command buffer) is finished at that
+// bind (the layer's FinishPendingContactSun) instead of taking the last-known maps; one never finished is not
+// published (the frame's other captures are). Test builds' "shadowdefer=0": publish at once with the last-known maps.
+inline std::atomic<bool> g_shadow_defer{true};
 [[nodiscard]] inline bool ShadowMapsCurrent(const Sun& sun) {
   return sun.shadow_generation == g_shadow_maps_generation.load(std::memory_order_acquire);
+}
+// Dec 10 2026 (GPU crash at 23:29, device lost in the contact apply step while the author switched RT settings; the Eden
+// Club crash pattern again): the game switched its sun cascades from view 0x9F59DCE0 to a new one. For a few frames
+// the threads' sets disagreed (new, old, new, a placeholder in layout 5, old), the contact pass bound the old view from
+// one of them, and the game destroyed that view 44 ms later: after its own last use, but while DGI's pass with it was
+// still on the GPU. The guard above only helps passes recorded after the destroy. So the layer notes when the views it
+// finds change (vulkan_layer.cpp LookUpShadowTextures), and the contact pass binds no game shadow map until they have
+// been the same for kShadowViewsSettleMs (several frames in flight, even at 20 fps). In steady play they never change
+// (the shadow map check: "its view changed 0 times"), so this only costs a few frames of held darkening at a switch.
+inline std::atomic<std::uint64_t> g_shadow_views_changed_ms{0u};  // 0 = never changed
+inline constexpr std::uint64_t kShadowViewsSettleMs = 250u;
+[[nodiscard]] inline bool SettledSince(const std::atomic<std::uint64_t>& changed_ms, std::uint64_t now_ms) {
+  const auto changed = changed_ms.load(std::memory_order_acquire);
+  // (A change stamped by another thread just after now_ms was read counts as not settled.)
+  return changed == 0u || (now_ms >= changed && now_ms - changed >= kShadowViewsSettleMs);
+}
+[[nodiscard]] inline bool ShadowViewsSettled(std::uint64_t now_ms) {
+  return SettledSince(g_shadow_views_changed_ms, now_ms);
+}
+// The same for the game's light list (Dec 10 2026, second crash at 23:54, leaving a level for the main menu: device
+// lost in the contact apply step). For ~0.4 s the captures alternated between the old level's light list (cluster
+// cells 0xDD6D1170 with its light arrays) and the menu's (0xD1D422F0); a contact pass bound the old one and the game
+// destroyed that cluster buffer 15 ms later, with the pass still on the GPU. The layer stamps this when a capture's
+// cluster cells buffer differs from the last one found (vulkan_layer.cpp NoteLightListFound), and the contact pass
+// binds none of the game's light buffers (light list, the sun's light-array entry) until it has been the same for
+// kShadowViewsSettleMs. Only the cells buffer is compared: it changed only at that switch (in the crash report's list it
+// stayed the same for 260 ms before), so steady play is unchanged.
+inline std::atomic<std::uint64_t> g_light_list_changed_ms{0u};  // 0 = never changed
+[[nodiscard]] inline bool LightListSettled(std::uint64_t now_ms) {
+  return SettledSince(g_light_list_changed_ms, now_ms);
+}
+// Frames whose light buffers were held back for that (the 10-second contact check line; reset there).
+inline std::atomic<std::uint32_t> g_light_list_unsettled{0u};
+// Both are also stamped when the game destroys one of its shadow maps or light buffers (vulkan_layer.cpp
+// ForgetShadowMapViewsLocked, ForgetLightBuffer): at a level unload it destroys them one after another, seconds apart,
+// with no new ones first, and a capture still naming the next one to go must not be bound meanwhile. A pass recorded
+// before the first destroy is not covered: it is only exposed if it bound a resource the game's own frame no longer
+// used, which the switch checks above are for.
+inline void NoteGameResourcesChanged(std::uint64_t now_ms) {
+  g_shadow_views_changed_ms.store(now_ms, std::memory_order_release);
+  g_light_list_changed_ms.store(now_ms, std::memory_order_release);
 }
 
 // Log hook for the contact pass's 10-second check line (set by the effects add-on; adapter_runtime has no ReShade log).
@@ -271,10 +335,30 @@ inline bool FrameCameraSun(Sun* sun, const FrameCamera& frame) {
   MultiplyColumnMajor(sun->static_matrix, change, sun->static_matrix);
   return true;
 }
+// Band-aid items 15, 18, 20 (Dec 12 2026): the frame rule. With the game's frame number readable, the game's resources
+// in a capture (shadow-map views, light buffers) and the sun itself are used only by passes recorded in the capture's
+// frame or the next: exactly what the game's destroy rule makes safe. It replaces the 250 ms "settled" windows after a
+// view or light-list switch, the 250 ms keeps of the last light list / sun entry, the 300 ms sun hold, the 500 ms
+// capture age and the "newest capture must be the one with the maps" rule. Test builds' "framerule=0": the old rules.
+inline std::atomic<bool> g_frame_rule{true};
+[[nodiscard]] inline bool FrameNow(std::uint32_t* frame) {
+  return g_frame_rule.load(std::memory_order_relaxed) && game_frame::Read(frame);
+}
+// Seen in `frame_now` or the frame before.
+[[nodiscard]] inline bool SeenThisOrLastFrame(bool known, std::uint32_t seen, std::uint32_t frame_now) {
+  return known && frame_now >= seen && frame_now - seen <= 1u;
+}
+inline std::atomic<bool> g_sun_capture_frame_known{false};  // the last capture of any kind has a frame number
+inline std::atomic<std::uint32_t> g_sun_capture_frame{0u};
 inline std::mutex g_sun_mutex;
 inline Sun g_sun = {};  // the last capture with an active sun
 inline std::atomic<std::uint64_t> g_sun_tick_ms{0u};         // last capture; 0 = never
 inline std::atomic<std::uint64_t> g_sun_active_tick_ms{0u};  // last capture with a sun
+// Dec 10 2026 review: capture numbers (not milliseconds) decide whether the newest capture is the one with the sun's
+// shadow maps. With ticks, a no-sun capture in the same millisecond as the last sun capture kept the old (possibly
+// destroyed) maps: the Eden Club crash pattern.
+inline std::atomic<std::uint64_t> g_sun_capture_seq{0u};  // last capture's number
+inline std::atomic<std::uint64_t> g_sun_active_seq{0u};   // number of the last capture with a sun
 // When the contact pass last recorded (Dec 7 2026): captures newer than this belong to the frame being recorded.
 inline std::atomic<std::uint64_t> g_prev_pass_ms{0u};
 
@@ -302,33 +386,29 @@ inline std::atomic<std::uint32_t> g_light0_fresh{0u};
 inline std::atomic<std::uint32_t> g_light0_kept{0u};
 inline std::atomic<std::uint32_t> g_light0_none{0u};
 
-inline void PublishSun(const Sun& captured, std::uint64_t now_ms) {
+inline void PublishSun(const Sun& captured_in, std::uint64_t now_ms) {
+  Sun captured = captured_in;
+  captured.frame_known = game_frame::Read(&captured.capture_frame);  // items 15, 18, 20 (the frame rule)
+  g_sun_capture_frame.store(captured.capture_frame, std::memory_order_relaxed);
+  g_sun_capture_frame_known.store(captured.frame_known, std::memory_order_release);
   if (captured.active) {
     {
       const std::lock_guard lock(g_sun_mutex);
       Sun sun = captured;
-      // Dec 7 2026 (the author: "RT sun shadows ... flickers, when looking at sun visibility debug view the whole screen
-      // flickers, sometimes showing green outlined geometry"): about 1 frame in 10 the frame's newest capture came from a
-      // game set with no shadow maps bound (the shadow map check's "no view", 1106 of 13444 frames), so the contact pass
-      // had no sun map that frame: no darkening, the Sun Visibility view black but for the zone check's green edges.
-      // When an earlier capture of the same frame (same camera and projection, at most kSameFrameMs before, no shadow
-      // map destroyed since: same generation) had the maps, the game itself uses them this frame: keep them.
-      const auto last_active = g_sun_active_tick_ms.load(std::memory_order_acquire);
-      if (sun.shadow_views[0] == 0u && sun.shadow_constants && g_sun.active && g_sun.shadow_constants
-          && g_sun.shadow_views[0] != 0u && g_sun.shadow_generation == sun.shadow_generation && last_active != 0u
-          && now_ms >= last_active && now_ms - last_active <= kSameFrameMs && sun.capture_view_known
-          && g_sun.capture_view_known && std::memcmp(sun.capture_view, g_sun.capture_view, sizeof(sun.capture_view)) == 0
-          && sun.capture_projection[0] == g_sun.capture_projection[0]
-          && sun.capture_projection[1] == g_sun.capture_projection[1]) {
-        for (int i = 0; i < 2; ++i) {
-          sun.shadow_views[i] = g_sun.shadow_views[i];
-          sun.shadow_layouts[i] = g_sun.shadow_layouts[i];
-        }
-        g_maps_kept.fetch_add(1u, std::memory_order_relaxed);
-      }
+      // Dec 7 2026 "same-frame keep" removed Dec 12 2026 (band-aid item 16, notes\Workflow\Band-aids.md): it gave a
+      // capture without shadow maps the maps of an earlier capture of the same frame. Over 2,171 saved five-second
+      // windows it fired 3 times, while 26,088 frames still went without maps: the cause is elsewhere (root cause A,
+      // the descriptor census), and reusing another capture's views is the class of the Eden Club GPU crash.
       g_sun = sun;
     }
     g_sun_active_tick_ms.store(now_ms, std::memory_order_release);
+  }
+  {
+    // Numbered under the sun lock so the two numbers always move together.
+    const std::lock_guard lock(g_sun_mutex);
+    const std::uint64_t seq = g_sun_capture_seq.load(std::memory_order_relaxed) + 1u;
+    if (captured.active) g_sun_active_seq.store(seq, std::memory_order_release);
+    g_sun_capture_seq.store(seq, std::memory_order_release);
   }
   g_sun_tick_ms.store(now_ms, std::memory_order_release);
 }
@@ -342,6 +422,26 @@ inline void PublishSun(const Sun& captured, std::uint64_t now_ms) {
 [[nodiscard]] inline bool CopySun(Sun* out, std::uint64_t now_ms, std::uint64_t fresh_since_ms = 0u) {
   const auto tick = g_sun_tick_ms.load(std::memory_order_acquire);
   if (tick == 0u) return false;
+  // The frame rule (items 15, 18, 20, Dec 12 2026): a capture of this frame or the last, else none ("waiting for the
+  // camera"); the last sun if it was captured then, else no sun. Its views and light buffers come with it: the game
+  // bound them in that frame, so they live through this frame's DGI work (the destroy rule).
+  if (std::uint32_t frame_now = 0u; FrameNow(&frame_now)) {
+    if (!SeenThisOrLastFrame(g_sun_capture_frame_known.load(std::memory_order_acquire),
+                             g_sun_capture_frame.load(std::memory_order_relaxed), frame_now)) {
+      return false;
+    }
+    Sun held = {};
+    {
+      const std::lock_guard lock(g_sun_mutex);
+      held = g_sun;
+    }
+    if (!held.active || !SeenThisOrLastFrame(held.frame_known, held.capture_frame, frame_now)) {
+      *out = {};
+      return true;
+    }
+    *out = held;
+    return true;
+  }
   // Never older than kSunFrameMaxMs (the pass was off for a while: its previous run is no guide then).
   const bool this_frame = fresh_since_ms != 0u && tick >= fresh_since_ms && now_ms - tick <= kSunFrameMaxMs;
   if (!this_frame && now_ms > tick && now_ms - tick > kSunMaxAgeMs) return false;
@@ -350,9 +450,11 @@ inline void PublishSun(const Sun& captured, std::uint64_t now_ms) {
     *out = {};
     return true;
   }
+  bool newest_has_sun = false;
   {
     const std::lock_guard lock(g_sun_mutex);
     *out = g_sun;
+    newest_has_sun = g_sun_active_seq.load(std::memory_order_acquire) == g_sun_capture_seq.load(std::memory_order_acquire);
   }
   // The Eden Club crash (Dec 5 2026, found with the test build's GPU crash reporter in three runs): at a scene change
   // the game's newest capture has no sun, and the held sun above still named the old shadow map. The game destroyed
@@ -360,7 +462,7 @@ inline void PublishSun(const Sun& captured, std::uint64_t now_ms) {
   // told the game to wait), and the GPU then read freed memory in the contact apply step. So the game's own resources
   // in a held sun (its shadow-map views and its light-array buffer) are only used while the newest capture is the
   // one that had them; the sun's direction and matrices are still held, so the extras do not flicker.
-  if (active_tick < tick) {
+  if (!newest_has_sun) {
     for (int i = 0; i < 2; ++i) {
       out->shadow_views[i] = 0u;
       out->shadow_layouts[i] = 0u;

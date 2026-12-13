@@ -113,7 +113,7 @@ void main() {
   if ((alive.w >> 8u) != ((alive.x ^ alive.y) & 0xFFFFFFu)) return;
   const mat4 world = mat4(vec4(g.row0.x, g.row1.x, g.row2.x, 0.0), vec4(g.row0.y, g.row1.y, g.row2.y, 0.0),
                           vec4(g.row0.z, g.row1.z, g.row2.z, 0.0), vec4(g.row0.w, g.row1.w, g.row2.w, 1.0));
-  const mat4 view_space = rt_frame.view * world;
+  const mat4 view_space = rt_frame.ghost_view * world;
   // Placed wins (Dec 1 flicker hunt). An entry is tied to its object only by its key (mesh, generation,
   // origin on a 2 cm grid). A tiny camera error moves the origin of an object with a far pivot into
   // another cell: the object then stores under a new key, and this entry would be appended as a
@@ -225,7 +225,7 @@ void main() {
         if (!uncertain) {
           const mat4 placed_view = mat4(vec4(a0.x, a1.x, a2.x, 0.0), vec4(a0.y, a1.y, a2.y, 0.0),
                                         vec4(a0.z, a1.z, a2.z, 0.0), vec4(p, 1.0));
-          const mat4 placed_world = rt_frame.inv_view * placed_view;
+          const mat4 placed_world = rt_frame.ghost_inv_view * placed_view;
           const vec4 w0 = vec4(placed_world[0][0], placed_world[1][0], placed_world[2][0], placed_world[3][0]);
           const vec4 w1 = vec4(placed_world[0][1], placed_world[1][1], placed_world[2][1], placed_world[3][1]);
           const vec4 w2 = vec4(placed_world[0][2], placed_world[1][2], placed_world[2][2], placed_world[3][2]);

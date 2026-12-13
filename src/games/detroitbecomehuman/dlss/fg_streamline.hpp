@@ -277,9 +277,21 @@ void OnDeviceDestroyed();
 // One line for the overlay. Empty before PrepareDevice ran.
 std::string StatusText();
 
+// Multi frame generation (Dec 13 2026): frames on screen per rendered frame the player wants, 2 (one generated frame,
+// the default and the old behaviour) .. 6 ([renodx-preset1] FrameGenerationMultiplier). Any thread; applied at the
+// next present (live while DLSS-G runs). DLSS-G gets min(wanted - 1, DLSSGState::numFramesToGenerateMax) generated
+// frames: 1 on an RTX 40 without MFG Unlocker, more on an RTX 50 or with MFG Unlocker (fg_streamline_parts/mfg.inl).
+void SetWantedMultiplier(std::uint32_t multiplier);
+
 // True while DLSS-G is switched on (it adds a frame to every game present). Any thread;
 // used by the frame limit (frame_limiter.hpp).
 bool GeneratingNow();
+// Dec 12 2026 (band-aid item 9, notes\Workflow\Band-aids.md): the video memory DLSS-G will take back when it switches
+// on again: its own estimate (slDLSSGGetState with eRequestVRAMEstimate, read at its first switch-on) while it is
+// connected but not generating (paused after a failure, restarting); 0 while it runs (its memory is already counted
+// as used), when it is not wanted, or before an estimate. The RT pools leave this much free (rt_poc UpdatePoolBudget),
+// so DLSS-G is not refused for want of memory the RT scene grew into ("6.66 of 6.63 GB").
+[[nodiscard]] std::uint64_t VramReserveBytes();
 
 #else
 
@@ -311,6 +323,7 @@ inline void SetMarker(Marker, std::uint64_t) {}
 inline void AfterPresent(std::uint64_t, VkResult) {}
 inline void OnDeviceDestroyed() {}
 inline std::string StatusText() { return {}; }
+inline void SetWantedMultiplier(std::uint32_t) {}
 inline bool GeneratingNow() { return false; }
 
 #endif

@@ -193,7 +193,7 @@ int TraceSample(ivec2 gi, ivec2 size, int rays, int divisor, out vec3 out_sum, o
     const float phi = 6.28318530718 * u1;
     const vec3 R = normalize(t * (cos(phi) * radius) + b * (sin(phi) * radius) + n * sqrt(max(1.0 - u2, 0.0)));
     const vec3 H = normalize(R + V);
-    RayResult r = TraceRayRt(uv0, P0, n, H, R, 0.0, eye, rt_jobs.ray_mask);
+    RayResult r = TraceRayRt(uv0, P0, n, H, R, 0.0, eye, rt_jobs.ray_mask & ~0x0Cu);  // no shadow-map objects (reflections only), no glass-only (0x08)
     ApplyMemory(r, uv0, eye, h);
     if (r.weight > 0.0 && r.reason != 49) {
       vec3 colour = max(r.color, vec3(0.0));
@@ -238,7 +238,10 @@ void main() {
     imageStore(RtGiOut, gi, vec4(0.0, 0.0, 0.0, -g_depth));
     return;
   }
-  if (any(isnan(result)) || any(isinf(result))) result = vec3(0.0);
+  if (any(isnan(result)) || any(isinf(result))) {
+    atomicAdd(rt_memory_stats[kRtFrameStats + 730u], 1u);  // Dec 13 2026: word 730, RT GI's NaN / Inf (made 0 here)
+    result = vec3(0.0);
+  }
   imageStore(RtGiOut, gi, vec4(clamp(result, vec3(0.0), vec3(65504.0)), weight > 0.0 ? g_depth : -g_depth));
 
   // Counters (detroit_rt_common.glsli kRtFrameStats words 66-77): samples, coloured rays, rays hitting

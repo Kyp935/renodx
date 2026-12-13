@@ -31,14 +31,15 @@
 
 #include <include/reshade.hpp>
 
-#include "../../../utils/shader.hpp"
+#include "../../../../utils/shader.hpp"
+#include "../../game_shaders.hpp"  // the game's shader hashes (Dec 10 2026)
 
 namespace renodx::games::detroitbecomehuman::ao_reader_probe {
 
-inline constexpr std::uint32_t kDownsampleShader = 0x3716A34Fu;
-inline constexpr std::uint32_t kHbaoShader = 0x2D2071B2u;
-inline constexpr std::uint32_t kTileShader = 0x94C0FAD2u;
-inline constexpr std::uint32_t kBlurShader = 0xE9DF0773u;
+inline constexpr std::uint32_t kDownsampleShader = renodx::games::detroitbecomehuman::game_shaders::kDepthMin4x;
+inline constexpr std::uint32_t kHbaoShader = renodx::games::detroitbecomehuman::game_shaders::kHbao;
+inline constexpr std::uint32_t kTileShader = renodx::games::detroitbecomehuman::game_shaders::kDilateTiles;
+inline constexpr std::uint32_t kBlurShader = renodx::games::detroitbecomehuman::game_shaders::kHbaoBlur;
 
 struct Entry {
   std::uint32_t binding = 0u;

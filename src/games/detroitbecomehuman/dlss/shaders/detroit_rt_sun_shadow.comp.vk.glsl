@@ -54,7 +54,7 @@ layout(set = 0, binding = 8, std140) uniform RtShadowFrame {
   vec4 row0;
   vec4 row1;
   vec4 row2;
-  uvec4 info;     // x = 1: valid
+  uvec4 info;     // x = 1: valid; z = 1: the scene is this frame's (Dec 12 2026); w = 1: remembered copies placed with the exact view (item 32)
   vec4 params;    // cos of the sun cone's half angle, ray length (m), near gap static (m), near gap moving (m)
   uvec4 control;  // conversion in use (0-3), probe this frame (0/1), frame index, 1 = depth-built normals only
 }
@@ -254,9 +254,14 @@ float TraceSun(vec3 p, vec3 n, vec3 to_sun, uint v, vec2 noise, bool count) {
   // Dec 8 2026 (the author: smaller blotches still on his back): his own arms' frame-old copies are met on their front faces.
   // A pixel on a moving object (a short probe back through the surface finds a moving copy within 10 cm: he moves ~5 cm a frame) skips moving
   // hits closer than kOwnLimbsM; the game's own shadow map still gives a character's self-shadowing.
+  // Dec 12 2026 (root cause D, band-aid item 31): the scene is this frame's (rt.info.z = 1; rt_poc TakeSceneForPass) on
+  // 100 % of frames in the final test, so moving objects are current: a hit on them near the start is real (an arm
+  // shadowing the body), and neither gap applies: moving objects take the static objects' near rule (the facet gap).
+  // Test builds' "sunscene=0" (the last scene) brings both gaps back.
+  const bool scene_current = rt.info.z == 1u;
   const float kOwnLimbsM = 0.35;
-  float moving_near = rt.params.w;
-  {
+  float moving_near = scene_current ? max(rt.params.z, grazing_near) : rt.params.w;
+  if (!scene_current) {
     rayQueryEXT qp;
     rayQueryInitializeEXT(qp, RtScene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0x20u,
                           ps + ns * 0.10, 0.0, -ns, 0.20);
@@ -274,16 +279,25 @@ float TraceSun(vec3 p, vec3 n, vec3 to_sun, uint v, vec2 noise, bool count) {
   while (rayQueryProceedEXT(qm)) {
   }
   if (rayQueryGetIntersectionTypeEXT(qm, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
-    if (count) atomicAdd(group_counts[20], 1u);
+    if (count) {
+      atomicAdd(group_counts[20], 1u);
+      // Word 23 (Dec 12 2026): moving hits closer than the old gaps (35 cm, or the moving near gap) with this frame's
+      // scene: the shadows the gaps used to drop (an arm on the body).
+      if (scene_current && rayQueryGetIntersectionTEXT(qm, true) < max(kOwnLimbsM, rt.params.w)) {
+        atomicAdd(group_counts[23], 1u);
+      }
+    }
     return 0.0;
   }
   // Remembered copies of solid meshes (mask 0x80, Dec 7 2026; the author: "shadows disappear and reappear depending on the
   // direction the camera is pointing"): the game draws only what the camera sees, so a tree behind the camera was not
   // in the scene and cast no shadow. Hits from 25 cm on only: a remembered copy can sit a few cm off its object (another
   // level of detail, a camera error), and must not shadow that object's own surface.
+  // Dec 12 2026 (band-aid item 32, root cause C): copies placed with the game's exact view (rt.info.w = 1) sit where
+  // their objects are drawn, so they start at the normal static gap like any static object.
   rayQueryEXT qg;
   rayQueryInitializeEXT(qg, RtScene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0x80u, origin,
-                        max(rt.params.z, 0.25), dir, length_m);
+                        rt.info.w == 1u ? rt.params.z : max(rt.params.z, 0.25), dir, length_m);
   while (rayQueryProceedEXT(qg)) {
   }
   if (rayQueryGetIntersectionTypeEXT(qg, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {

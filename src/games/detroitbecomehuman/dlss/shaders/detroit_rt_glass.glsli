@@ -1,0 +1,658 @@
+// Detroit RT reflections on glass (research only; DETROIT_RT_POC, Dec 8 2026, roadmap C1; RtPocGlass). The body of
+// detroit_rt_glass.comp.vk.glsl and detroit_rt_glass_fog.comp.vk.glsl (RT_GLASS_FOG: reads the game's fog volume).
+//
+// Method: Control's (Ray Tracing Gems II ch. 46, "Ray Tracing in Control"): transparent surfaces are found with camera
+// rays against a glass-only instance mask, capped at the solid surface's depth; only the nearest glass gets a ray-traced
+// reflection; one mirror ray per pixel (roughness ignored: no denoiser); the game's own Fresnel and intensity weights
+// are kept, and the ray-traced light replaces the game's cubemap term where it has a colour.
+//
+// The game's glass (decompiled 0xFCAFB548 and 283 cubemap-gathering forward shaders of the Dec 5 dump): its light is
+// (direct specular + cube x (F0 x DFG.x + DFG.y) x cavity x _fIBLIntensity + decals) x fog.a + fog.rgb x opacity,
+// blended into the transparency layer; the composite 0x20593E9D adds that layer onto the scene. cube = the game's
+// cubemap gather at the glass point (cluster probes, zone filter, box parallax fading out between roughness 0.2 and 0.6,
+// mip = roughness x max mip). DFG = the game's split-sum LUT (bindless texture 5) at (N.V, roughness). F0 (a colour)
+// and roughness are compiled constants per shader: read from each glass shader's SPIR-V (rt_poc.cpp ParseGlassShader;
+// table after the glass rows, index in the entry's word 6 bits 16-23); where a shader computes them, the glass row's
+// defaults (RtPocGlassF0, RtPocGlassRoughness). fog = the game's froxel fog volume (its set 1 b18, element 0) at the
+// glass point, as its glass shaders read it (second pass, Dec 8 2026): only in the fog variant, only for instances
+// whose shader reads it and whose draw used the set bound here (entry word 6 bit 24). Cavity is left at 1.
+//
+// Here, per pixel of the SSR pass (the reflection trace's size, sets 0-4 as detroit_rt_reflect_aim_leaf):
+//   1. a camera ray against mask 0x08 (rt_poc.cpp kMaskGlass: the game's glass), from the camera to 5 cm past the
+//      depth buffer's surface (much glass writes depth itself);
+//   2. the hit triangle's normal from its positions entry (rt_poc.cpp GlassEntry, word 11 bit 27), facing the camera;
+//   3. one mirror ray, coloured as the reflection rays are (detroit_rt_reflect.glsli TraceRayRt: the screen, a borrow;
+//      MaterialShade; the colour memory without jitter; past characters without a colour);
+//   4. out = weight x (RT colour x reflection intensity - the game's cubemap term) x (F0 x DFG.x + DFG.y) x
+//      _fIBLIntensity x fog.a, alpha 1 where glass was found (-1 for glass blending with SRC_ALPHA; 0 elsewhere).
+//      Where the ray found no colour the change is 0 (the game's cubemap stays).
+// The adapter's prepare adds it onto the image (detroit_rt_glass_composite). Frame words 338 / 339 count glass pixels
+// found / with a ray-traced colour.
+//
+// SPDX-License-Identifier: MIT
+
+#define RT_AIM 1
+#define RT_LEAF_ALPHA 1
+#define RT_NO_MAIN 1
+#include "detroit_rt_reflect.glsli"
+
+layout(set = 1, binding = 24, rgba16f) uniform writeonly image2D GlassOut;
+// The glass history (Dec 9 2026 evening; detroit_rt_glass_temporal): where this pixel's glass point was on screen last
+// frame, minus where it is now (pixels of this pass), from the game's _mVsPosToPrevVsPos and _mPrevProjection as its
+// SSR ray march uses them.
+layout(set = 1, binding = 27, rg16f) uniform writeonly image2D GlassMotionOut;
+vec2 g_glass_motion = vec2(0.0);
+// In-shader glass (Dec 12 2026; rt_poc_parts/glass_in_shader.inl): the device depth of glass the game's own patched
+// shader will finish (glass entry bit 30), 0 elsewhere; the patched shader adds the change only to its fragment at
+// this depth. Such pixels carry coverage 2 (not 1) in the change, so the composite leaves them alone.
+layout(set = 1, binding = 30, rgba32f) uniform writeonly image2D GlassDepthOut;  // in-shader glass: its plane (Dec 12 2026)
+vec4 g_glass_plane_out = vec4(0.0);  // in-shader glass: the hit triangle's plane (view space: normal to the camera, n . P)
+vec3 g_glass_face_n = vec3(0.0);
+// The glass match check (Dec 12 2026, test builds; the author: "I don't like all this guessing"): which glass object DGI's
+// copy has at this pixel (a hash of its index and position buffer addresses, as GlassEntryKey on the CPU; 0 = none).
+// The composite compares it with where the game's patched glass shaders drew (their marks) and counts per object.
+layout(set = 1, binding = 31, r32ui) uniform writeonly uimage2D GlassIdentityOut;
+uint g_glass_identity = 0u;
+uint GlassKey(uvec4 a, uvec4 d) {
+  uint h = 2166136261u;
+  h = (h ^ a.z) * 16777619u;
+  h = (h ^ a.w) * 16777619u;
+  h = (h ^ d.x) * 16777619u;
+  h = (h ^ d.y) * 16777619u;
+  return h == 0u ? 1u : h;
+}
+// Dec 9 2026: DGI's own copy of the game's DFG LUT (sssr_runtime CopyGlassDfg, from the glass draws' own set), so the
+// glass reads it whatever game set is bound as set 4. All zero until copied (then Karis' fit is used).
+layout(set = 1, binding = 26) uniform sampler2D GlassDfgLut;
+#ifdef RT_GLASS_FOG
+// The game's froxel fog volume (its g_rb3DPassTextures[0], set 1 b18 of its glass draws), put in DGI's own set 1 b25
+// each frame (sssr_runtime WriteGlassFog; Dec 9 2026: steady, from the game's own descriptor writes).
+layout(set = 1, binding = 25) uniform sampler3D GlassFogVolume;
+#endif
+
+// The glass row after the GI header and the sun row (rt_poc.cpp FillScene, row 5): _fIBLIntensity, F0, roughness,
+// on (1) as floats.
+vec4 GlassParams() {
+  const uint b = GiHeaderBase() + 5u;
+  if (b >= uint(rt_jobs.entries.length())) return vec4(0.0);
+  return uintBitsToFloat(rt_jobs.entries[b]);
+}
+
+// Rows 6 and 7: the game's _vFogSetup; (_vFogSubCrop.xy, 1 = fog on, switches: bit 0 the shaders' own F0 / roughness,
+// bit 1 coarse colours in full, bit 2 no coarse colours (neither: capped), bit 3 strong glass in full; see GlassPixel).
+vec4 GlassRow(uint row) {
+  const uint b = GiHeaderBase() + row;
+  if (b >= uint(rt_jobs.entries.length())) return vec4(0.0);
+  return uintBitsToFloat(rt_jobs.entries[b]);
+}
+
+// A glass shader's own (F0 rgb, roughness) from the table after row 7 (index + 1 in the entry; 0 or -1 parts: the
+// glass row's defaults).
+void GlassMaterial(uint index, vec4 params, out vec3 f0, out float roughness) {
+  f0 = vec3(clamp(params.y, 0.0, 1.0));
+  roughness = clamp(params.z, 0.0, 1.0);
+  if (index == 0u || (uint(max(GlassRow(7u).w, 0.0) + 0.5) & 1u) == 0u) return;
+  const vec4 m = GlassRow(7u + index);
+  if (m.x >= 0.0 && m.y >= 0.0 && m.z >= 0.0 && !any(isnan(m.xyz)) && !any(isinf(m.xyz))) f0 = min(m.xyz, vec3(16.0));
+  if (m.w >= 0.0 && m.w <= 1.0) roughness = m.w;
+}
+
+// One vertex's normal from the game's normals stream (32-bit word: 3 x 10-bit signed, > 512 negative, / 511), as its
+// vertex shaders decode it.
+vec3 GlassVertexNormal(uint64_t base, uint index) {
+  const int w = int(LeafU32(base + uint64_t(index) * uint64_t(4)).v);
+  int x = w & 1023;
+  int y = (w >> 10) & 1023;
+  int z = (w >> 20) & 1023;
+  if (x > 512) x |= -1024;
+  if (y > 512) y |= -1024;
+  if (z > 512) z |= -1024;
+  return vec3(float(x), float(y), float(z)) * (1.0 / 511.0);
+}
+
+// The glass hit's view-space normal (facing the camera ray dir), its object number, its set's texture count and the
+// entry's glass word (word 6 >> 16: bits 0-7 material index + 1, bit 8 fog), from the instance's table entry (rt_poc.cpp
+// GlassEntry). The normal is the mesh's smooth one (its three vertex normals by the hit's barycentrics; Dec 9 2026: the
+// triangle's flat normal stepped curved glass) where the instance's normals row has them, else the triangle's. False:
+// no glass entry, or a read outside the bounds.
+bool GlassSurface(int instance, uint primitive, vec2 bary, vec3 dir, out vec3 n, out uint object, out uint textures,
+                  out bool alpha_blended, out uint glass_word, out bool smooth_normal) {
+  smooth_normal = false;
+  n = vec3(0.0, 0.0, 1.0);
+  object = 0xFFFFFFFFu;
+  textures = 0u;
+  alpha_blended = false;
+  glass_word = 0u;
+  if (instance < 0 || uint(instance) >= rt_jobs.job_count) return false;
+  const uint base = rt_jobs.capacity + uint(instance) * 4u;
+  if (base + 3u >= uint(rt_jobs.entries.length())) return false;
+  const uvec4 a = rt_jobs.entries[base];
+  const uvec4 b = rt_jobs.entries[base + 1u];
+  const uvec4 c = rt_jobs.entries[base + 2u];
+  const uvec4 d = rt_jobs.entries[base + 3u];
+  if ((c.w & 0x8000000u) == 0u) return false;
+  if ((c.w & 0x4000000u) != 0u) object = (c.w >> 8u) & 0xFFFFu;
+  alpha_blended = (c.w & 0x10000000u) != 0u;
+  textures = c.y;
+  glass_word = b.z >> 16u;
+  const uint64_t indices = packUint2x32(a.zw);
+  const uint64_t positions = packUint2x32(d.xy);
+  if (indices == uint64_t(0) || positions == uint64_t(0) || d.z < 12u) return false;
+  const uint64_t triangle = indices + uint64_t(primitive) * uint64_t(12);
+  const uint i0 = LeafU32(triangle).v;
+  const uint i1 = LeafU32(triangle + uint64_t(4)).v;
+  const uint i2 = LeafU32(triangle + uint64_t(8)).v;
+  if (max(i0, max(i1, i2)) >= d.w) return false;
+  const vec3 p0 = MatPosition(positions, d.z, i0);
+  const vec3 p1 = MatPosition(positions, d.z, i1);
+  const vec3 p2 = MatPosition(positions, d.z, i2);
+  const mat3 m = transpose(mat3(rt_instances[instance].row0.xyz, rt_instances[instance].row1.xyz,
+                                rt_instances[instance].row2.xyz));
+  const vec3 e = cross(m * (p1 - p0), m * (p2 - p0));
+  if (!(dot(e, e) > 1.0e-20) || any(isnan(e)) || any(isinf(e))) return false;
+  // Dec 11 2026 (the author, The Hostage: "specks of magenta flickering all across the screen"): small glass (broken shards,
+  // crumbs; every side of the hit triangle under 35 cm since Dec 11 17:45: The Hostage shards are 10-30 cm) is left to the game. One mirror ray on a piece a few pixels big
+  // flickers as it moves between pixels. Panes and tall tubes have at least one long side. Switch bit 64 ("glasssmall=1"): kept.
+  {
+    const vec3 w0 = m * (p1 - p0);
+    const vec3 w1 = m * (p2 - p0);
+    const vec3 w2 = m * (p2 - p1);
+    const float longest = max(dot(w0, w0), max(dot(w1, w1), dot(w2, w2)));
+    // ... and slivers (Dec 11, same run: long thin strips across the floor, thinner than 1.5 cm: the shards' pieces
+    // joined wrongly in the RT copy, or a crack line). Thickness = twice the area / the longest side.
+    const float thickness = length(e) / sqrt(max(longest, 1.0e-12));
+    // Not for in-shader glass (entry bit 30, Dec 12 2026): the game's own shader decides where it shows (the limits were
+    // a stand-in for that).
+    if ((longest < 0.1225 || thickness < 0.015) && (uint(max(GlassRow(7u).w, 0.0) + 0.5) & 64u) == 0u
+        && (c.w & 0x40000000u) == 0u) {
+      // Band-aid item 38 (Dec 12 2026): how much glass still meets this limit, refractive (entry bit 31: no twin, its
+      // output is an integer) or other glass without a twin (words 712 / 713). Zero = the limit can go.
+      atomicAdd(rt_memory_stats[kRtFrameStats + ((c.w & 0x80000000u) != 0u ? 712u : 713u)], 1u);
+      return false;
+    }
+  }
+  n = normalize(e);
+  if (dot(n, dir) > 0.0) n = -n;
+  g_glass_face_n = n;  // the flat normal, toward the camera (in-shader glass: the plane the game's fragments are on)
+  // The smooth normal: the instance's normals row (rt_poc.cpp GlassEntry: address, vertex count, 1), object space,
+  // turned as the positions; flipped to the side of the flat one (the side facing the camera).
+  // Rows after the GI header: 0-4 header, 5 glass, 6-7 fog, 8-260 the materials, 261 the raster's depth terms, 262 the frame's jitter (Dec 12), 263 the game GI buffer counts (RT
+  // review 4, Dec 9 2026; 262 the frame's jitter since Dec 12, materials 8-261), 264-267 (header rows), then one per instance
+  // (rt_poc.cpp: 16 + capacity x 80 + 80 + kGlassRowsBytes bytes into the buffer = row 268 after the header).
+  const uint row = GiHeaderBase() + kRtFirstInstanceRow + uint(instance);
+  if (row < uint(rt_jobs.entries.length())) {
+    const uvec4 nr = rt_jobs.entries[row];
+    const uint64_t normals = packUint2x32(nr.xy);
+    if (nr.w == 1u && normals != uint64_t(0) && max(i0, max(i1, i2)) < nr.z) {
+      const vec3 ns = GlassVertexNormal(normals, i0) * (1.0 - bary.x - bary.y) + GlassVertexNormal(normals, i1) * bary.x
+                      + GlassVertexNormal(normals, i2) * bary.y;
+      const vec3 nv = m * ns;
+      if (dot(nv, nv) > 1.0e-12 && !any(isnan(nv)) && !any(isinf(nv))) {
+        vec3 smooth_n = normalize(nv);
+        if (dot(smooth_n, n) < 0.0) smooth_n = -smooth_n;
+        n = smooth_n;
+        smooth_normal = true;
+      }
+    }
+  }
+  return true;
+}
+
+// The game's fog transmittance at the glass point (view-space P, screen uv of this pixel), as its glass shaders read
+// it: uv x _vFogSubCrop (v flipped), slice log(view depth x setup.x) x setup.y x setup.z; the volume's alpha. 1 without
+// the fog variant, with fog off, or for glass whose draw did not read it from the set bound here.
+float GlassFog(vec3 P, vec2 uv, uint glass_word) {
+#ifdef RT_GLASS_FOG
+  if ((glass_word & 0x100u) == 0u) return 1.0;
+  const vec4 setup = GlassRow(6u);
+  const vec4 crop = GlassRow(7u);
+  const float depth = -P.z;
+  if (!(crop.z > 0.5) || !(setup.x > 0.0) || !(depth > 0.0) || !(crop.x > 0.0) || !(crop.y > 0.0)) return 1.0;
+  const vec2 at = uv * crop.xy;
+  const vec3 coordinate = vec3(at.x, crop.y - at.y, log(depth * setup.x) * setup.y * setup.z);
+  if (any(isnan(coordinate)) || any(isinf(coordinate))) return 1.0;
+  const float fog = textureLod(GlassFogVolume, coordinate, 0.0).w;
+  if (isnan(fog) || isinf(fog)) return 1.0;
+  return clamp(fog, 0.0, 1.0);
+#else
+  return 1.0;
+#endif
+}
+
+// The glass object's scene zone (S_MESH_OBJECT._uiSceneZoneIndex, word 68, as the game's glass shader filters its
+// probes), else the screen's zone at this pixel (the surface behind the glass). >= 32: no zone filter.
+uint GlassZone(uint object) {
+  const uint b = GiHeaderBase();
+  if (object != 0xFFFFFFFFu && b + 3u < uint(rt_jobs.entries.length())) {
+    const uint objects = rt_jobs.entries[b + 3u].z;  // 0 while the GI header is off
+    if (object < objects && uint(GiObjects[nonuniformEXT(object)].words.length()) > 68u) {
+      return GiObjects[nonuniformEXT(object)].words[68];
+    }
+  }
+  const ivec2 zone_size = textureSize(rt_aim_zone, 0);
+  if (zone_size.x <= 0 || zone_size.y <= 0) return 255u;
+  return uint((texelFetch(rt_aim_zone, clamp(g_spec_pix, ivec2(0), zone_size - 1), 0).x * 255.0) + 0.1);
+}
+
+// The game's own cubemap term for glass at view-space point P, reflection direction R (the inline gather of its glass
+// shaders = 0x32EC9A05's per-probe code; see the header). Uncovered weight stays black, as the game's.
+vec3 GameCubemap(vec3 P, vec3 R, float roughness, uint zone) {
+  const uint eye = min(rt_aim_pass._uEyeIndex, 1u);
+  const uint cw = rt_aim_cluster._ClusterInfo._uiFinestMipWidth;
+  const uint ch = rt_aim_cluster._ClusterInfo._uiFinestMipHeight;
+  const uint cd = rt_aim_cluster._ClusterInfo._uiFinestMipDepth;
+  if (cw == 0u || ch == 0u || cd == 0u || !(P.z < 0.0)) return vec3(0.0);
+  const vec4 cp = rt_aim_cluster._ClusterInfo._mClusterProjMatrix * vec4(P, 1.0);
+  if (!(abs(cp.w) > 1.0e-6)) return vec3(0.0);
+  const vec3 cn = cp.xyz / cp.w;
+  const int cx = clamp(int(float(cw) * (cn.x * 0.5 + 0.5)), 0, int(cw) - 1);
+  const int cy = clamp(int(float(ch) * (cn.y * 0.5 + 0.5)), 0, int(ch) - 1);
+  const int cz = clamp(int(log((-P.z) * rt_aim_cluster._ClusterInfo._fInvNearP)
+                           * rt_aim_cluster._ClusterInfo._fRcpLogZSliceGeomFactor), 0, int(cd) - 1);
+  const uint cell = (uint(cx) + uint(cy) * cw + uint(cz) * rt_aim_cluster._ClusterInfo._uiFinestMipWidthHeight) * 3u + 1u;
+  if (cell >= uint(rt_aim_cells.length())) return vec3(0.0);
+  const uint first = rt_aim_cells[cell].LightFirstIndex;
+  const uint count = min(rt_aim_cells[cell].LightCount, 128u);
+  const uint index_count = uint(rt_aim_indices.length());
+  if (first > index_count || count > index_count - first) return vec3(0.0);
+  const uint zone_bit = zone < 32u ? (1u << zone) : 0u;
+  const float parallax_fade = smoothstep(0.2, 0.6, roughness);
+  vec3 sum = vec3(0.0);
+  float remaining = 1.0;
+  for (int i = int(count) - 1; i >= 0; --i) {
+    const uint p = rt_aim_indices[first + uint(i)];
+    if (p >= 128u) continue;
+    const uint mask = uint(rt_aim_ibl._aArray[p]._vfExtentSceneZone.w);
+    if (!(zone >= 32u || mask == 0u || (zone_bit & mask) != 0u)) continue;
+    const mat4 vs_to_ls = rt_aim_ibl._aArray[p]._mVsToLs[eye];
+    const vec4 params = rt_aim_ibl._aArray[p]._vfParameters;
+    const vec3 p_ls = (vs_to_ls * vec4(P, 1.0)).xyz;
+    const vec3 fade = smoothstep(vec3(params.x), vec3(1.0), abs(p_ls / rt_aim_ibl._aArray[p]._vfExtentSceneZone.xyz));
+    const float w = (1.0 - fade.x) * (1.0 - fade.z) * (1.0 - fade.y);
+    if (!(w > 0.0)) continue;
+    const vec3 d = mat3(vs_to_ls) * R;
+    const vec3 dn = normalize(d);
+    const vec3 t3 = max((rt_aim_ibl._aArray[p]._vfLsBoxMax.xyz - p_ls) / dn, (rt_aim_ibl._aArray[p]._vfLsBoxMin.xyz - p_ls) / dn);
+    vec3 dir = mix(normalize(p_ls + dn * min(min(t3.x, t3.y), t3.z)), d, vec3(parallax_fade));
+    if (!(params.z > 0.0)) dir = mat3(rt_aim_ibl._aArray[p]._mLsToWs) * dir;
+    dir.y = -dir.y;
+    const uint t0 = rt_aim_ibl._aArray[p]._uiSpecular0TextureIndex;
+    if (t0 >= 128u) continue;
+    const float mip = mix(0.0, params.y, roughness);
+    vec3 colour = textureLod(rt_aim_cubes[nonuniformEXT(t0)], dir, mip).xyz;
+    const float blend = rt_aim_ibl._aArray[p]._fUVSpecularBlend;
+    const uint t1 = rt_aim_ibl._aArray[p]._uiSpecular1TextureIndex;
+    if (blend != 0.0 && t1 < 128u) colour = mix(colour, textureLod(rt_aim_cubes[nonuniformEXT(t1)], dir, mip).xyz, blend);
+    sum += colour * params.w * (remaining * w);
+    remaining *= (1.0 - w);
+    if (remaining < 1.0e-4) break;
+  }
+  if (any(isnan(sum)) || any(isinf(sum))) return vec3(0.0);
+  return max(sum, vec3(0.0));
+}
+
+// The game's split-sum (scale, bias): its DFG LUT (bindless texture 5, as its glass shaders read it) when the set has
+// it, else Karis' fit of the same integral (UE4 mobile EnvBRDFApprox).
+vec2 GameDfg(float n_dot_v, float roughness, uint textures) {
+  // Dec 9 2026: DGI's copy of the game's LUT first (valid whatever set 4 is; zero until copied).
+  const vec2 copied = textureLod(GlassDfgLut, vec2(n_dot_v, roughness), 0.0).xy;
+  if (!any(isnan(copied)) && !any(isinf(copied)) && (copied.x > 0.0 || copied.y > 0.0)) return copied;
+  if (textures > 5u) {
+    const vec2 lut = textureLod(LeafTextures[5], vec2(n_dot_v, roughness), 0.0).xy;
+    if (!any(isnan(lut)) && !any(isinf(lut))) return lut;
+  }
+  const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+  const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
+  const vec4 r = roughness * c0 + c1;
+  const float a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
+  return vec2(-1.04, 1.04) * a004 + r.zw;
+}
+
+uint g_glass_depth_kind = 0u;  // Dec 12 2026: 1 depth-writing glass not confirmed by the depth buffer, 2 confirmed, 3 no depth writes
+bool g_glass_found = false;   // this pixel has glass in front of its solid surface (frame word 338)
+bool g_glass_traced = false;  // ... and its mirror ray found a colour (339)
+vec3 g_cam_dir = vec3(0.0);     // Dec 12 2026: this pixel's camera ray (the scene depth check)
+float g_cam_ray_length = 0.0;
+vec2 g_cam_ndc = vec2(0.0);
+
+vec4 GlassPixel(ivec2 pix, vec4 params) {
+  const uint eye = CB._uEyeIndex;
+  g_spec_pix = ivec2((vec2(((pix * ivec2(2)) * CB._iScaleNeo4k.xy) + CB._iInputViewportOrigin) + vec2(0.5))
+                     * CB._fUpscalingFactor);
+  const vec2 uv0 = vec2(pix) * CB._fOutputViewportInverseSize;
+  // Dec 12 2026 (the author, The Hostage shards: "there has to be a proper way"): the camera ray goes through the pixel's
+  // CENTRE, where the game's rasteriser sampled its glass (Vulkan: pixel p covers [p, p+1), sample at p + 0.5). Through
+  // the corner (as before) the found-glass mask sat half a pixel off the drawn glass: invisible on panes, but on glass a
+  // few pixels wide it put the reflection beside the piece and let it pop as the piece moved over the pixel grid.
+  // Switch bit 128 (test word "glasscorner=1"): the corner, as before.
+  const bool corner = (uint(max(GlassRow(7u).w, 0.0) + 0.5) & 128u) != 0u;
+  const vec2 uv_ray = corner ? uv0 : (vec2(pix) + 0.5) * CB._fOutputViewportInverseSize;
+  vec2 ndc_ray = uv_ray * 2.0 - 1.0;
+  // ... and this frame's TAA jitter (glass row 262, from S_PASS: the jittered minus the plain projection; z its [1][1]
+  // for the y sign; w 1 = known). These SSR constants carry no jitter (glass jitter probe, Dec 12: [2][0], [2][1] = 0 every
+  // frame) while the game rasterised its glass with it: without it the found-glass mask stood still while the drawn glass
+  // moved by up to half a pixel every frame, so small glass disagreed with its own reflection differently each frame.
+  const vec4 jitter = GlassRow(262u);
+  const uint sampling = uint(max(GlassRow(7u).w, 0.0) + 0.5);
+  if (!corner && (sampling & 512u) == 0u && jitter.w > 0.5 && all(lessThan(abs(jitter.xy), vec2(0.05)))) {
+    // Switch bit 1024 (test word "glassjit=2"): the jitter's opposite (a sign check by the raster-check rate below).
+    vec2 offset = (sampling & 1024u) != 0u ? -jitter.xy : jitter.xy;
+    if ((jitter.z < 0.0) != (CB._mProjection[eye][1][1] < 0.0)) offset.y = -offset.y;
+    ndc_ray -= offset;
+  }
+  vec3 view_ray = (CB._mInvProjection[eye] * vec4(ndc_ray, 0.0, 1.0)).xyz;
+  // Dec 12 2026 (match check: the twins' fragments were ~1.4 % further than DGI's glass point on the slanted fish tanks):
+  // the camera ray from the projection the game rasterised with (S_PASS _mJitteredProjection: x / y terms, glass row
+  // 260; w terms in row 261), through the pixel centre: its own sample ray, jitter included. Same length convention as
+  // the CB ray (view_ray at z = view_ray.z, so ray_length / depth stays the depth-buffer scale). Switch bit 4096
+  // ("glassray=0"): the SSR constants' ray as before.
+  const vec4 raster_xy = GlassRow(260u);
+  const vec4 raster_w = GlassRow(261u);
+  if (!corner && (sampling & 4096u) == 0u && jitter.w > 0.5 && abs(raster_xy.x) > 1.0e-6 && abs(raster_xy.y) > 1.0e-6) {
+    vec2 ndc_centre = uv_ray * 2.0 - 1.0;
+    if ((raster_xy.y < 0.0) != (CB._mProjection[eye][1][1] < 0.0)) ndc_centre.y = -ndc_centre.y;  // y flipped there
+    const float w_at = raster_w.z * view_ray.z + raster_w.w;  // clip w for a point at view_ray.z (P11 z + P15)
+    const vec2 xy_at = (ndc_centre * w_at - raster_xy.zw * view_ray.z) / raster_xy.xy;
+    if (!any(isnan(xy_at)) && !any(isinf(xy_at))) view_ray = vec3(xy_at, view_ray.z);
+  }
+  const float ray_length = length(view_ray);
+  if (!(ray_length > 1.0e-6)) return vec4(0.0);
+  const vec3 dir = view_ray / ray_length;
+  g_cam_dir = dir;
+  g_cam_ray_length = ray_length;
+  g_cam_ndc = ndc_ray;
+  // 1. The nearest glass up to the depth buffer's surface (the sky: up to 500 m). Up to 5 cm PAST it: much of the
+  // game's glass writes depth (blended with depth writes: Eden Club doors, Dec 8 2026 test), so the depth buffer often
+  // IS the glass; stopping short of it found only the panes' edges.
+  const float depth0 = texelFetch(DepthSampler, pix, 0).x;
+  const float t_max = depth0 > 0.0 ? ray_length / depth0 + 0.05 : 500.0;
+  if (!(t_max > 0.1)) return vec4(0.0);
+  rayQueryEXT query;
+  // Not forced opaque (Dec 8 2026 second pass): glass with a cut-out test is non-opaque (its leaf entry) and confirmed
+  // only where the game's texture is not cut out, as the reflection trace's leaves; all other glass is opaque.
+  rayQueryInitializeEXT(query, RtScene, gl_RayFlagsNoneEXT, 0x08u, vec3(0.0), 0.05, dir, t_max);
+  while (rayQueryProceedEXT(query)) {
+    if (rayQueryGetIntersectionTypeEXT(query, false) == gl_RayQueryCandidateIntersectionTriangleEXT
+        && LeafKeeps(uint(rayQueryGetIntersectionInstanceIdEXT(query, false)),
+                     uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, false)),
+                     rayQueryGetIntersectionBarycentricsEXT(query, false), rayQueryGetIntersectionTEXT(query, false))) {
+      rayQueryConfirmIntersectionEXT(query);
+    }
+  }
+  if (rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionTriangleEXT) return vec4(0.0);
+  const float t = rayQueryGetIntersectionTEXT(query, true);
+  const int instance = rayQueryGetIntersectionInstanceIdEXT(query, true);
+  const uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, true));
+  const vec2 bary = rayQueryGetIntersectionBarycentricsEXT(query, true);
+  // 2. Its normal (the mesh's smooth one where known) and its shader's values.
+  vec3 n;
+  uint object;
+  uint textures;
+  bool alpha_blended;
+  uint glass_word;
+  bool smooth_normal;
+  if (!GlassSurface(instance, primitive, bary, dir, n, object, textures, alpha_blended, glass_word, smooth_normal)) {
+    return vec4(0.0);
+  }
+  // Dec 12 2026 (the author, The Hostage shards: "a proper way to fix this"): the raster check. Glass that writes depth left
+  // its own depth in the depth buffer wherever the game drew it this frame; the same triangle hit through the same sample
+  // point (pixel centre + this frame's jitter, above) is at that depth to ~1e-5. A hit further than 0.1 % from it means the
+  // game did not draw this glass at this pixel (our copy is a fraction of a pixel off at a piece's edge, or the glass is
+  // hidden), so the pixel keeps the game's own look. Glass drawn without depth writes stays as before (the composite's
+  // layer test covers SRC_ALPHA glass). Frame words 437 (depth-writing glass found) / 438 (confirmed); switch bit 256
+  // (test word "glassdepth=0") counts but does not leave the unconfirmed pixels out.
+  {
+    const uint entry = rt_jobs.capacity + uint(instance) * 4u;
+    const bool writes_depth = entry + 2u < uint(rt_jobs.entries.length())
+                              && (rt_jobs.entries[entry + 2u].w & 0x20000000u) != 0u;
+    if (writes_depth) {
+      const bool confirmed = depth0 > 0.0 && abs(t - ray_length / depth0) <= 1.0e-3 * (ray_length / depth0);
+      g_glass_depth_kind = confirmed ? 2u : 1u;
+      if (!confirmed && (sampling & 256u) == 0u) return vec4(0.0);
+    } else {
+      g_glass_depth_kind = 3u;
+    }
+  }
+  g_glass_found = true;
+  {
+    const uint key_base = rt_jobs.capacity + uint(instance) * 4u;
+    if (key_base + 3u < uint(rt_jobs.entries.length())) {
+      g_glass_identity = GlassKey(rt_jobs.entries[key_base], rt_jobs.entries[key_base + 3u]);
+    }
+  }
+  {
+    const vec3 glass_point = dir * t;
+    const vec4 now_clip = CB._mProjection[eye] * vec4(glass_point, 1.0);
+    const vec4 prev_clip = CB._mPrevProjection[eye] * (CB._mVsPosToPrevVsPos[eye] * vec4(glass_point, 1.0));
+    const vec2 viewport = vec2(CB._uiOutputViewportSize);
+    if (now_clip.w > 1.0e-6 && prev_clip.w > 1.0e-6) {
+      g_glass_motion = ((prev_clip.xy / prev_clip.w) - (now_clip.xy / now_clip.w)) * 0.5 * viewport;
+    } else {
+      g_glass_motion = vec2(-1.0e4);  // behind last frame's camera: no history
+    }
+  }
+  // Alpha: 1 = glass whose light lands in the layer unscaled (premultiplied); -1 = glass blending with SRC_ALPHA, whose
+  // light is scaled by its opacity (the composite scales the change by 1 - the layer's alpha). The sign survives the
+  // composite's bilinear tap at a pane's edge; its size is the glass coverage.
+  // In-shader glass: the glass entry's bit 30 (its pipeline has a patched twin): coverage 2, and its device depth.
+  const uint in_shader_entry = rt_jobs.capacity + uint(instance) * 4u;
+  const bool in_shader = in_shader_entry + 2u < uint(rt_jobs.entries.length())
+                         && (rt_jobs.entries[in_shader_entry + 2u].w & 0x40000000u) != 0u;
+  const float found = (alpha_blended ? -1.0 : 1.0) * (in_shader ? 2.0 : 1.0);
+  // Dec 12 2026 (the author, colour view: "magenta shapes flickering / stretching"): while in-shader glass is active (switch
+  // bit 2048), only glass the game's shaders cannot finish (refractive: integer output, entry bit 31) is still added by
+  // the composite. Other glass without the in-shader bit was not drawn with a twin here (or is a piece of DGI's scene
+  // copy the game did not draw at this pixel): left to the game (coverage 2 = the composite skips it, depth 0 = no twin
+  // adds anything).
+  const bool refractive = in_shader_entry + 2u < uint(rt_jobs.entries.length())
+                          && (rt_jobs.entries[in_shader_entry + 2u].w & 0x80000000u) != 0u;
+  if (!in_shader && !refractive && (uint(max(GlassRow(7u).w, 0.0) + 0.5) & 2048u) != 0u) {
+    return vec4(0.0, 0.0, 0.0, (alpha_blended ? -1.0 : 1.0) * 2.0);
+  }
+  const vec3 glass = dir * t;
+  const float n_dot_v = clamp(dot(n, -dir), 0.0, 1.0);
+  const vec3 R = normalize(reflect(dir, n));
+  // 3. One mirror ray, coloured as the reflection rays are (detroit_rt_reflect.glsli TraceRay without the noise).
+  g_learn_object = false;
+  g_memory_no_jitter = true;
+  g_rt_hit_known = false;
+  g_rt_mirror_hit = false;
+  g_rt_screen_hidden = false;
+  const uint seed = MemoryHash(uint(pix.x) | (uint(pix.y) << 16u)) ^ 0x6A09E667u;
+  g_probe_on = true;  // the flicker probe (detroit_rt_reflect.glsli ProbeRecord): this pixel's first material shading
+  g_probe_pix = pix;
+  RayResult r = TraceRayRt(uv0, glass, n, n, R, 0.0, eye, rt_jobs.ray_mask);
+  MaterialShade(r, uv0, eye);
+  if (g_probe_on && !g_rt_hit_known) {  // no known hit: recorded as "object 0" (a hit that comes and goes counts)
+    const int keep_instance = g_rt_hit_instance;
+    g_rt_hit_instance = -1;
+    ProbeRecord(0x20u, r.color);  // reason nibble 2: no hit
+    g_rt_hit_instance = keep_instance;
+  }
+  RayResult fine = r;  // the exact colours only (screen, borrow, the hit's own texture, sky): before the colour memory
+  ApplyMemory(r, uv0, eye, seed);
+  if (sp.prev_centre.y > 0.5 && g_rt_hit_known && !(r.weight > 0.0) && g_rt_hit_instance >= 0
+      && uint(g_rt_hit_instance) < uint(rt_instances.length())
+      && ((rt_instances[g_rt_hit_instance].custom_index_and_mask >> 24u) & 0x02u) != 0u
+      && (rt_jobs.ray_mask & 0x01u) != 0u) {
+    // A character without a colour: past it, against static meshes and the shadow-map objects (as TraceRay).
+    r = TraceRayRt(uv0, glass, n, n, R, 0.0, eye, rt_jobs.ray_mask & 0x05u);
+    MaterialShade(r, uv0, eye);
+    fine = r;
+    g_memory_count = false;
+    ApplyMemory(r, uv0, eye, seed);
+    g_memory_count = true;
+  }
+  // Dec 10 2026 (the author: "reflection flickers ... the glass on the side of the club"): the history follows the
+  // reflection, not the pane. A mirror image sits behind the glass at the virtual point (glass + view direction x hit
+  // distance); reprojecting with the glass point's motion matched the history only while the camera turned, so a
+  // walking camera lost it to the clamp and the raw one-ray reflection flickered. Virtual-point reprojection is the usual
+  // specular history rule (AMD FidelityFX SSSR / NVIDIA NRD's virtual motion for smooth surfaces).
+  // Test builds' "glassvirtual=0" (switch bit 32): the glass point's motion, as before (the author: "reflections seem to move
+  // off of objects with camera movement").
+  if (g_rt_hit_known && g_rt_hit_t > 0.0 && g_rt_hit_t < 1000.0
+      && (uint(max(GlassRow(7u).w, 0.0) + 0.5) & 32u) == 0u) {
+    const vec3 virtual_point = glass + dir * g_rt_hit_t;
+    const vec4 now_clip = CB._mProjection[eye] * vec4(virtual_point, 1.0);
+    const vec4 prev_clip = CB._mPrevProjection[eye] * (CB._mVsPosToPrevVsPos[eye] * vec4(virtual_point, 1.0));
+    if (now_clip.w > 1.0e-6 && prev_clip.w > 1.0e-6) {
+      g_glass_motion = ((prev_clip.xy / prev_clip.w) - (now_clip.xy / now_clip.w)) * 0.5 * vec2(CB._uiOutputViewportSize);
+    }
+  }
+  const float weight = clamp(r.weight, 0.0, 1.0);
+  if (!(weight > 0.0) || any(isnan(r.color)) || any(isinf(r.color))) return vec4(0.0, 0.0, 0.0, found);
+  g_glass_traced = true;
+  // 4. The change to the game's glass light, with its shader's F0 (a colour) and roughness, and the game's fog.
+  vec3 f0;
+  float roughness;
+  GlassMaterial(glass_word & 0xFFu, params, f0, roughness);
+  const vec3 cube = GameCubemap(glass, R, roughness, GlassZone(object));
+  const vec2 dfg = GameDfg(n_dot_v, roughness, textures);
+  const vec3 fresnel = max(f0 * dfg.x + dfg.y, vec3(0.0));
+  const float fog = GlassFog(glass, uv0, glass_word);
+  // Coarse colours (second pass, Dec 8 2026: blocks on the Eden Club tubes once their own F0 of ~4 applied): what the
+  // colour memory added (memory cells, an object's or a triangle group's average) is coarse; fine blurred on rough
+  // floors, but glass is a mirror. Its share is capped so its Fresnel weight stays <= 0.15 (ordinary glass, F0 0.04-
+  // 0.05: in full; the tubes: ~4 %): continuous, so no pixel switches between sources (a hard switch by the ray's
+  // main source flickered: 0.28 % of the screen vs 0.02 %, frozen club front). Test words: "glasscoarse=1" in full,
+  // "glasscoarse=0" none.
+  const uint switches = uint(max(GlassRow(7u).w, 0.0) + 0.5);
+  // Strong glass (Dec 8 2026: the Eden Club tubes, F0 ~4): the ray-traced part gets at most plain glass's weight at this
+  // angle (F0 = the glass row's default, 0.04); the rest stays the game's smooth cubemap, so the total stays the game's.
+  // Ordinary glass is not limited. Test builds' "glassstrong=1": in full. (First reason, flat triangle normals making
+  // steps on curved glass, is gone since the smooth normals; see below.)
+  const vec3 plain = vec3(clamp(params.y, 0.0, 1.0) * dfg.x + dfg.y);
+  // Dec 9 2026: the mesh's smooth normals removed the steps, but the limit stays: in full (test at the Eden Club tubes)
+  // the reflection came out far stronger than the game's (its strong glass also multiplies by a cavity texture term,
+  // 0.33-1, not read here) and added flicker (full picture 0.83 % vs 0.30 % off, glass alone 0.11 % vs 0.006 %), as
+  // F0 ~4 magnifies every change in the reflected colours (the room's LED walls and moving androids).
+  const vec3 fresnel_rt = (switches & 8u) != 0u ? fresnel : min(fresnel, max(plain, vec3(0.0)));
+  const float strongest = max(fresnel_rt.r, max(fresnel_rt.g, fresnel_rt.b));
+  // Dec 10 2026 (the author: flicker on the club's side windows): none by default now. Auto test, camera turning 0.3 degrees
+  // a frame at the Eden Club front, the side window: flickering 53 % of its pixels with the capped share, 33 % without
+  // (the memory's cells change as the camera moves; the glass history could not hold them: 59 % without it). The look
+  // kept the reflected ambulance and bus stop, without the dark blocks. "glasscoarse=1" brings back the old cap.
+  float coarse_share = 0.0;
+  if ((switches & 16u) != 0u) coarse_share = strongest > 0.15 ? 0.15 / strongest : 1.0;
+  if ((switches & 2u) != 0u) coarse_share = 1.0;
+  if ((switches & 4u) != 0u) coarse_share = 0.0;
+  const float fine_weight = !any(isnan(fine.color)) && !any(isinf(fine.color)) ? clamp(fine.weight, 0.0, 1.0) : 0.0;
+  const float scale = max(sp.extra.y, 0.0);
+  const vec3 traced = min(max(r.color, vec3(0.0)) * scale, vec3(60000.0));
+  const vec3 traced_fine = min(max(fine.color, vec3(0.0)) * scale, vec3(60000.0));
+  const vec3 change = mix(fine_weight * (traced_fine - cube), weight * (traced - cube), coarse_share);
+  // Dec 13 2026 (band-aid items 38 / 40): the game's refractive glass with a twin (glass_spirv.hpp, integer output) adds
+  // this to its own cubemap term BEFORE its Fresnel, cavity term, _fIBLIntensity and fog: the change goes out in the
+  // cubemap's units, without DGI's Fresnel (so without the strong-glass limit above, which stood in for the cavity term
+  // DGI does not read).
+  if (in_shader && refractive) {
+    if (any(isnan(change)) || any(isinf(change))) return vec4(0.0, 0.0, 0.0, found);
+    if (dot(g_glass_face_n, g_glass_face_n) > 0.5) g_glass_plane_out = vec4(g_glass_face_n, dot(g_glass_face_n, glass));
+    return vec4(clamp(change * abs(found), vec3(-60000.0), vec3(60000.0)), found);  // rgba16f holds up to 65504
+  }
+  const vec3 delta = change * fresnel_rt * max(params.x, 0.0) * fog;
+  if (any(isnan(delta)) || any(isinf(delta))) return vec4(0.0, 0.0, 0.0, found);
+  // Dec 12 2026: for the game's patched glass shaders (glass_spirv.hpp), the PLANE of the triangle hit here (view space:
+  // its flat normal toward the camera, n . P). Their fragment is DGI's glass when its own view-space position
+  // (interp_vfVsPosition, before the game's per-material depth bias) is on it. A plane, not this pixel's depth: this pass
+  // runs at the SSR pass's size (1280x535 while the game drew its glass at 1505x629 with DLSS), so a fragment sits up to
+  // half a texel off this pixel's ray; on slanted glass its depth differs, its plane does not.
+  if (in_shader && dot(g_glass_face_n, g_glass_face_n) > 0.5) g_glass_plane_out = vec4(g_glass_face_n, dot(g_glass_face_n, glass));
+  // rgb = change x coverage (the encoding the glass history, the blit and the twins read: they divide by |a|). Dec 13
+  // 2026: in-shader glass (|found| = 2) wrote the change unscaled, so its twins added half of it.
+  return vec4(clamp(delta * abs(found), vec3(-60000.0), vec3(60000.0)), found);  // rgba16f holds up to 65504
+}
+
+// Dec 12 2026 (match check: the game's glass fragments were ~1.5 % further than DGI's glass copy, in view space): the
+// same compare for the solid scene. Test builds only (switch bit 8192, RtPocGlassCheck): this pixel's camera ray against
+// the objects the game drew this frame (0x40 placed static, 0x20 moving; cut-outs taken as solid) vs the game's depth
+// along the same ray. Frame words: 440-442 hits by the depth's distance (under 2 m, 2-6 m, further); 443 no hit up to
+// 1.25 x the depth; 444 / 445 ratio (game / DGI) under 0.9 / from 1.1; 446 pixels checked; 447 within 0.1 %;
+// 448-639 three 64-bucket histograms (one per distance) of the ratio from 0.9 in steps of 0.003125, by the SSR
+// convention (z = view_ray.z / depth, as the reflections read it); 640-703 one histogram (all distances) of the same
+// ratio with the depth through the full inverse projection (z / w), in case the convention itself is off.
+void SceneDepthCheck(ivec2 pix) {
+  if (!(g_cam_ray_length > 1.0e-6)) return;
+  const float depth0 = texelFetch(DepthSampler, pix, 0).x;
+  if (!(depth0 > 0.0)) return;
+  const float t_game = g_cam_ray_length / depth0;
+  if (!(t_game > 0.1) || t_game > 400.0) return;
+  atomicAdd(rt_memory_stats[kRtFrameStats + 446u], 1u);
+  rayQueryEXT query;
+  rayQueryInitializeEXT(query, RtScene, gl_RayFlagsOpaqueEXT, 0x60u, vec3(0.0), 0.05, g_cam_dir, t_game * 1.25 + 0.5);
+  while (rayQueryProceedEXT(query)) {
+  }
+  if (rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
+    atomicAdd(rt_memory_stats[kRtFrameStats + 443u], 1u);
+    return;
+  }
+  const float t_dgi = rayQueryGetIntersectionTEXT(query, true);
+  const float ratio = t_game / t_dgi;
+  const uint band = t_game < 2.0 ? 0u : (t_game < 6.0 ? 1u : 2u);
+  atomicAdd(rt_memory_stats[kRtFrameStats + 440u + band], 1u);
+  if (abs(ratio - 1.0) <= 1.0e-3) atomicAdd(rt_memory_stats[kRtFrameStats + 447u], 1u);
+  if (ratio < 0.9) {
+    atomicAdd(rt_memory_stats[kRtFrameStats + 444u], 1u);
+  } else if (ratio >= 1.1) {
+    atomicAdd(rt_memory_stats[kRtFrameStats + 445u], 1u);
+  } else {
+    atomicAdd(rt_memory_stats[kRtFrameStats + 448u + band * 64u + min(uint((ratio - 0.9) / 0.003125), 63u)], 1u);
+  }
+  const vec4 p = CB._mInvProjection[CB._uEyeIndex] * vec4(g_cam_ndc, depth0, 1.0);
+  if (abs(p.w) > 1.0e-12 && abs(g_cam_dir.z) > 1.0e-6) {
+    const float exact = ((p.z / p.w) / g_cam_dir.z) / t_dgi;
+    if (exact >= 0.9 && exact < 1.1) {
+      atomicAdd(rt_memory_stats[kRtFrameStats + 640u + min(uint((exact - 0.9) / 0.003125), 63u)], 1u);
+    }
+  }
+}
+
+void main() {
+  const ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+  const ivec2 out_size = imageSize(GlassOut);
+  if (any(greaterThanEqual(pix, out_size))) return;
+  vec4 result = vec4(0.0);
+  const vec4 params = GlassParams();
+  const bool split_left =
+      kRtSplitPercent > 0 && float(pix.x) < float(kRtSplitPercent) * 0.01 * float(CB._uiOutputViewportSize.x);
+  if (params.w > 0.5 && !split_left && uint(pix.x) < CB._uiOutputViewportSize.x
+      && uint(pix.y) < CB._uiOutputViewportSize.y) {
+    result = GlassPixel(pix, params);
+    // One pixel in 16 (its atomics on a few words slowed the game enough to break the auto test's menu steps).
+    if ((uint(max(GlassRow(7u).w, 0.0) + 0.5) & 8192u) != 0u && ((pix.x | pix.y) & 3) == 0) SceneDepthCheck(pix);
+    // Dec 12 2026: the sizes this pass works with (words 704-711, the CPU keeps the last frame's).
+    if ((uint(max(GlassRow(7u).w, 0.0) + 0.5) & 8192u) != 0u && pix == ivec2(0)) {
+      const ivec2 depth_size = textureSize(DepthSampler, 0);
+      rt_memory_stats[kRtFrameStats + 704u] = CB._uiOutputViewportSize.x;
+      rt_memory_stats[kRtFrameStats + 705u] = CB._uiOutputViewportSize.y;
+      rt_memory_stats[kRtFrameStats + 706u] = uint(out_size.x);
+      rt_memory_stats[kRtFrameStats + 707u] = uint(out_size.y);
+      rt_memory_stats[kRtFrameStats + 708u] = uint(depth_size.x);
+      rt_memory_stats[kRtFrameStats + 709u] = uint(depth_size.y);
+      rt_memory_stats[kRtFrameStats + 710u] = floatBitsToUint(CB._fOutputViewportInverseSize.x);
+      rt_memory_stats[kRtFrameStats + 711u] = floatBitsToUint(CB._fOutputViewportInverseSize.y);
+    }
+  }
+  // Dec 13 2026 (broken-value check): a NaN / Inf written as the glass change (word 729; counted, not changed).
+  if (any(isnan(result)) || any(isinf(result))) atomicAdd(rt_memory_stats[kRtFrameStats + 729u], 1u);
+  imageStore(GlassOut, pix, result);
+  imageStore(GlassDepthOut, pix, g_glass_plane_out);
+  imageStore(GlassIdentityOut, pix, uvec4(g_glass_identity, 0u, 0u, 0u));
+  imageStore(GlassMotionOut, pix, vec4(clamp(g_glass_motion, vec2(-60000.0), vec2(60000.0)), 0.0, 0.0));
+  // Dec 12 2026: the raster check's counts (words 437-439; until then the jitter probe, which showed these SSR constants
+  // have no jitter: [2][0] = [2][1] = 0 every frame).
+  const uint depth_found = subgroupAdd(g_glass_depth_kind == 1u || g_glass_depth_kind == 2u ? 1u : 0u);
+  const uint depth_confirmed = subgroupAdd(g_glass_depth_kind == 2u ? 1u : 0u);
+  const uint no_depth = subgroupAdd(g_glass_depth_kind == 3u ? 1u : 0u);
+  if (subgroupElect()) {
+    if (depth_found != 0u) atomicAdd(rt_memory_stats[kRtFrameStats + 437u], depth_found);
+    if (depth_confirmed != 0u) atomicAdd(rt_memory_stats[kRtFrameStats + 438u], depth_confirmed);
+    if (no_depth != 0u) atomicAdd(rt_memory_stats[kRtFrameStats + 439u], no_depth);
+  }
+  const uint found = subgroupAdd(g_glass_found ? 1u : 0u);
+  const uint traced = subgroupAdd(g_glass_traced ? 1u : 0u);
+  if (subgroupElect()) {
+    if (found != 0u) atomicAdd(rt_memory_stats[kRtFrameStats + 338u], found);
+    if (traced != 0u) atomicAdd(rt_memory_stats[kRtFrameStats + 339u], traced);
+  }
+}

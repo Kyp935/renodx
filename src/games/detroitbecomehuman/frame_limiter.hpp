@@ -7,9 +7,10 @@
 // game starts its next frame on a steady cadence. Waiting there, at the start of the next
 // frame, keeps the input delay low (the game reads input after the wait).
 //
-// The limit counts frames on screen. While frame generation adds one frame per game
-// present, the game itself is held to half the limit; while it is off (menus, pause,
-// loading) to the full limit. Generated frames are presented below ReShade (AMD's present
+// The limit counts frames on screen. While frame generation adds frames to every game
+// present, the game itself is held to the limit divided by the multiplier (2x: half; DLSS-G
+// multi frame generation, Dec 13 2026: 3x a third, 4x a quarter ...); while it is off
+// (menus, pause, loading) to the full limit. Generated frames are presented below ReShade (AMD's present
 // thread, Streamline's pacer), so only the game's own presents pass through here.
 //
 // With the limit off, AfterGamePresent returns at once and nothing is created.
@@ -53,8 +54,14 @@ inline std::int64_t Frequency() {
   return frequency;
 }
 
+// Frames on screen per game present while frame generation runs (Dec 13 2026, multi frame generation): 2 for AMD FSR
+// and DLSS-G 2x; fg_streamline sets 3 .. 6 while DLSS-G generates more. Any thread.
+inline std::atomic<std::uint32_t> g_frames_per_game_frame{2u};
+
 struct State {
   std::int64_t next = 0;  // QPC time the game's next frame may start; 0 = not running
+  bool last_generating = false;  // Dec 10 2026 review: the cadence restarts when frame generation starts or stops
+  std::uint32_t last_multiplier = 2u;  // Dec 13 2026: ... and when the multiplier changes
   float logged_fps = 0.f;  // the limit last logged; 0 = off
   HANDLE timer = nullptr;
   bool timer_tried = false;
@@ -167,16 +174,32 @@ inline void AfterGamePresent(float target_fps, bool generating) {
   const float fps = std::clamp(target_fps, kMinFps, kMaxFps);
   if (fps != state.logged_fps) {
     Log(std::format(
-        "{:.0f} fps on screen. While frame generation runs, the game is held to {:.1f} fps.",
+        "{:.0f} fps on screen. While frame generation runs, the game is held to {:.1f} fps ({}x).",
         fps,
-        fps * 0.5f));
+        fps / static_cast<float>(std::clamp(g_frames_per_game_frame.load(std::memory_order_acquire), 2u, 8u)),
+        std::clamp(g_frames_per_game_frame.load(std::memory_order_acquire), 2u, 8u)));
     state.logged_fps = fps;
     state.next = 0;  // start a new cadence
     state.summary_lines = 0u;  // a minute of summaries after each change
   }
 
+  const std::uint32_t multiplier =
+      std::clamp(g_frames_per_game_frame.load(std::memory_order_acquire), 2u, 8u);
+  if (generating != state.last_generating || (generating && multiplier != state.last_multiplier)) {
+    // Dec 10 2026 review: the old cadence was set for the other interval (2x or 1/2x): with generation just stopped,
+    // the next frame waited up to two frame times (a hitch at every pause / unpause). Start a new cadence.
+    // Dec 13 2026: the same when the DLSS-G multiplier changes.
+    if (generating && multiplier != state.last_multiplier) {
+      Log(std::format(
+          "{:.0f} fps on screen with {}x frame generation: the game is held to {:.1f} fps.",
+          fps, multiplier, fps / static_cast<float>(multiplier)));
+    }
+    state.last_generating = generating;
+    state.last_multiplier = multiplier;
+    state.next = 0;
+  }
   const std::int64_t frequency = Frequency();
-  const double game_fps = generating ? fps * 0.5 : static_cast<double>(fps);
+  const double game_fps = generating ? fps / static_cast<double>(multiplier) : static_cast<double>(fps);
   const auto interval = static_cast<std::int64_t>(std::llround(static_cast<double>(frequency) / game_fps));
   const std::int64_t now = Now();
 
@@ -239,6 +262,12 @@ inline void BeforeReflexSleep(bool generating) {
   internal::g_streamline_owned_until.store(
       internal::Now() + internal::Frequency() / 4, std::memory_order_release);
   AfterGamePresent(g_target_fps.load(std::memory_order_acquire), generating);
+}
+
+// Frames on screen per game present while generation runs (Dec 13 2026, DLSS-G multi frame generation): 2 .. 6.
+// fg_streamline calls this when it switches DLSS-G on; AMD FSR keeps the default 2.
+inline void SetFramesPerGameFrame(std::uint32_t frames) {
+  internal::g_frames_per_game_frame.store(std::clamp(frames, 2u, 8u), std::memory_order_release);
 }
 
 // True while the NVIDIA DLSS path waits for each present (it ran within the last 250 ms).

@@ -23,7 +23,9 @@
  * same bit its image creation (0x14067A6E6) turns into VK_IMAGE_CREATE_ALIAS_BIT. Those stay where they are, as the
  * game's own pinned textures do; everything else is tidied as before. Nothing on screen changes.
  *
- * Patched once when the add-on loads (before the game draws), only when the bytes match this build. The jump in the
+ * Patched once when the add-on loads (before the game draws), only when the bytes match this build. Dec 13 2026: Steam
+ * Build 12158144 too (exe_build.hpp): the same 35 bytes found once in the Steam exe, 0x740 lower (the "do not move"
+ * test reads the same +0x314 offset there). The jump in the
  * game is one aligned 8-byte write; the new test runs in a small block of memory next to the game.
  */
 
@@ -39,12 +41,15 @@
 
 #include <include/reshade.hpp>
 
+#include "exe_build.hpp"
+
 namespace renodx::games::detroitbecomehuman::dlss::defrag_alias_fix {
 
-inline constexpr std::uint32_t kEpicTimestamp = 0x64DD157Eu;
+// Epic build addresses; Steam Build 12158144 has the same code at kSteamShift lower (each site matched once).
 inline constexpr std::uintptr_t kCheckRva = 0x665DA0u;     // test byte ptr [rbx+0x314], 0x20
 inline constexpr std::uintptr_t kContinueRva = 0x665DA9u;  // add the texture to the tidy-up's list
 inline constexpr std::uintptr_t kSkipRva = 0x665E00u;      // next texture
+inline constexpr std::uintptr_t kSteamShift = 0x740u;      // Epic 0x665D86 -> Steam 0x665646 (check 0x665660, skip 0x6656C0)
 // 0x140665D86..0x140665DA9: mov rax,[rbx]; mov rcx,rbx; call [rax+18h]; test al,al; jne +16h; mov rax,[rbx];
 // mov rcx,rbx; call [rax+10h]; test al,al; je +60h; test byte [rbx+314h],20h; jne +57h.
 inline constexpr std::uintptr_t kExpectedRva = 0x665D86u;
@@ -104,15 +109,17 @@ inline bool Install() {
   const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module);
   if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
   const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(module + dos->e_lfanew);
-  if (nt->Signature != IMAGE_NT_SIGNATURE || nt->FileHeader.TimeDateStamp != kEpicTimestamp
-      || nt->OptionalHeader.SizeOfImage <= kSkipRva
-      || std::memcmp(module + kExpectedRva, kExpected, sizeof(kExpected)) != 0) {
+  const exe_build::Build build = exe_build::Detect();
+  const std::uintptr_t shift = build == exe_build::Build::kSteam ? kSteamShift : 0u;
+  if (nt->Signature != IMAGE_NT_SIGNATURE || build == exe_build::Build::kUnknown
+      || nt->OptionalHeader.SizeOfImage <= kSkipRva - shift
+      || std::memcmp(module + kExpectedRva - shift, kExpected, sizeof(kExpected)) != 0) {
     reshade::log::message(reshade::log::level::warning,
                           "Detroit memory fix: this DetroitBecomeHuman.exe is not the build the fix was made for; "
                           "the game's memory tidy-up is left as it is (the Ultrawide menu crash can happen).");
     return false;
   }
-  auto* check = module + kCheckRva;
+  auto* check = module + kCheckRva - shift;
   const auto check_address = reinterpret_cast<std::uintptr_t>(check);
   if ((check_address & 7u) != 0u) return false;  // the jump goes in with one aligned 8-byte write
 
@@ -146,8 +153,8 @@ inline bool Install() {
       0xFF, 0x25, 0x00, 0x00, 0x00, 0x00,        // 2D
       0, 0, 0, 0, 0, 0, 0, 0,                    // 33: skip address
   };
-  const std::uint64_t continue_address = reinterpret_cast<std::uint64_t>(module + kContinueRva);
-  const std::uint64_t skip_address = reinterpret_cast<std::uint64_t>(module + kSkipRva);
+  const std::uint64_t continue_address = reinterpret_cast<std::uint64_t>(module + kContinueRva - shift);
+  const std::uint64_t skip_address = reinterpret_cast<std::uint64_t>(module + kSkipRva - shift);
   const std::uint64_t counter_address = reinterpret_cast<std::uint64_t>(&g_kept);
   static_assert(sizeof(std::atomic<std::uint32_t>) == sizeof(std::uint32_t));
   std::memcpy(code + 0x18, &continue_address, 8);

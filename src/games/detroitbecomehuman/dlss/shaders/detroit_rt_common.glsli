@@ -228,7 +228,20 @@ const uint kRtFrameStats = 8u;
 const uint kRtFrameTileWords = 84u;
 const uint kRtFrameTileStride = 15u;
 const uint kRtFramePyramidWord = 324u;
-const uint kRtFrameStatsWords = 328u;
+// Dec 10 2026: the flicker probe's per-pixel state after the frame counters (not copied, not cleared): 512 x 256
+// probes (every 8th pixel of the glass pass) x 2 words (state, frame record).
+const uint kRtMeshTexSlots = 32768u;  // Dec 11 2026 (S2): the per-mesh texture-number cache after the probe words
+const uint kRtMeshTexWords = kRtMeshTexSlots * 8u;  // 8 words per mesh since Dec 12 2026 (item 23): marker, base word, base DGI slot, roughness word / slot, metal word / slot, spare
+// DGI's own texture array (item 23, Dec 12 2026; rt_poc_parts/texture_mirror.inl): set 2 b11 (DGI slots), b12 (the fill's
+// translation: game slot -> DGI slot | generation << 16, then per DGI slot its generation while live, else 0).
+const uint kRtGameTexSlots = 8192u;
+const uint kRtTexMirrorSlots = 16384u;
+const uint kRtProbeWords = 393216u;  // 3 words a probe (state, frame | kind | distance, two frames ago)
+const uint kRtFrameStatsWords = 732u;  // 728-730 (Dec 13 2026): NaN / Inf written by the reflection / glass / RT GI passes; 731 hits with the full ray cone's level (raycone);  // 724-726 (Dec 13 2026): word 718 split: no cache slot / never written / another word; 727 fresh instances primed (matprime);  // 718-723 (Dec 13 2026): word 716's drops by cause: cache miss / slot free (destroyed or evicted) / slot reassigned / not live 2, 3, 4+ frames;  // 714-717 (Dec 12 2026, item 23): DGI's texture array: fresh reads stored / remembered reads through it / dropped (texture gone) / no DGI slot;  // 712-713 (Dec 12 2026): glass pixels the small-glass limit left out (refractive / other);  // 704-711 (Dec 12 2026): the glass pass's sizes (SceneDepthCheck); 440-703 (Dec 12 2026): the scene depth check (detroit_rt_glass SceneDepthCheck);  // 436 (Dec 11 2026): samples material-shaded hits taught the colour memory (memlearn);  // 428-435 (Dec 11 2026): material reads out of bounds by source (row .w);  // 424-426 (Dec 11 2026): hitibl hits asking / held / coverage x 255; 423 (Dec 10 2026): probe hits that came back; 405-422 (Dec 10 2026): probe scene kinds that went / came; 373-404 (Dec 10 2026): probe reason changes (old / new); 363-372 (Dec 10 2026): the glass flicker probe (ProbeRecord); 359-362 (Dec 10 2026): the last 'material word past its buffer' hit (instance + 1, material, word, buffer words); 353-358 (Dec 10 2026): lamps at hits (LampPrefilter / LampsAt); 348-352 (Dec 9 2026): rays behind the camera (main); 340-344 (Dec 9 2026): which material bound check failed (MaterialSurface);
+// The first per-instance row after the GI header (rt_poc sets_leaves_materials.inl kFirstInstanceRow; Dec 13 2026).
+const uint kRtFirstInstanceRow = 268u;
+// 345-347: leaf test candidates tested / kept / passed (LeafKeeps, 1 pixel in 256)
+// (was 340)  // 328-335 (Dec 8 2026): material shading (detroit_rt_reflect MaterialShade)
 // sp.extra.z bit 8: surface colours (inject in the fill, look up in the trace; RtPocSurfaceColour).
 const uint kSurfaceFlag = 256u;
 
@@ -292,7 +305,7 @@ void ColourAccumAdd(uint index, float v) {
 }
 // The ghost alive table (detroit_rt_scene_ghosts.glsli binding 7): z = the mesh's generation.
 layout(set = 2, binding = 7, std430) readonly buffer RtAliveIds { uvec4 rt_alive_ids[]; };
-layout(set = 2, binding = 4, std430) buffer RtMemoryStats { uint rt_memory_stats[kRtFrameStats + kRtFrameStatsWords]; };
+layout(set = 2, binding = 4, std430) buffer RtMemoryStats { uint rt_memory_stats[kRtFrameStats + kRtFrameStatsWords + kRtProbeWords + kRtMeshTexWords]; };
 
 #define CB cbuf.CB0
 

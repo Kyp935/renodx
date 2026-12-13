@@ -1,4 +1,5 @@
 #version 450
+#extension GL_KHR_shader_subgroup_ballot : require
 
 // Detroit SSSR - hierarchical screen-space reflection trace.
 //
@@ -192,6 +193,12 @@ float LoadSurface(ivec2 cell, int mip) {
 
 // Hierarchical traversal of the depth pyramid (FidelityFX SSSR, inverted Z).
 // origin/direction are in (uv.xy, depth); returns true on a hit.
+// Dec 11 2026 (speed, test word "sssrearly=1", flag bit 2): AMD FidelityFX SSSR's low-occupancy exit. A wave stops
+// searching once 4 or fewer of its rays are still marching (non-mirror rays only); a stopped ray is a hit only if it is
+// within the thickness of the surface under it (as FFX validates by depth distance), else a miss (reason 3).
+bool g_early_exit_ok = false;
+const uint kMinTraversalOccupancy = 4u;
+
 bool HierarchicalRaymarch(vec3 origin, vec3 direction, int max_iterations,
                           out vec3 position, out float ray_t, out int iterations,
                           out int exit_reason) {
@@ -233,6 +240,16 @@ bool HierarchicalRaymarch(vec3 origin, vec3 direction, int max_iterations,
         || any(greaterThanEqual(position.xy, vec2(1.0)))) {
       exit_reason = 1;
       break;  // left the ray extent or the screen
+    }
+    if (g_early_exit_ok && subgroupBallotBitCount(subgroupBallot(true)) <= kMinTraversalOccupancy) {
+      const float s0 = LoadSurface(ivec2(floor(position.xy * base_resolution)), 0);
+      const float pen = (s0 > 0.0 && position.z > 0.0) ? (s0 / position.z - 1.0) : 1.0e9;
+      exit_reason = 3;
+      if (abs(pen) <= max(sp.trace.x, 1.0e-4)) {
+        hit = true;
+        exit_reason = 0;
+      }
+      break;
     }
     const vec2 mip_position = mip_resolution * position.xy;
     const float surface_z = LoadSurface(ivec2(floor(mip_position)), mip);
@@ -518,6 +535,7 @@ RayResult TraceRay(ivec2 pix, int slice, ivec2 noise_pix, vec3 N, float roughnes
   result.color = vec3(0.0);
   result.weight = 0.0;
   result.motion = vec2(1024.0);
+  g_early_exit_ok = (uint(sp.cache2.w + 0.5) & 4u) != 0u && roughness >= 0.0001;
   result.iterations = 0;
   result.hit_px = vec2(-1.0e4);
   result.reason = 99;

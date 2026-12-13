@@ -32,8 +32,8 @@
 #include <string>
 #include <vector>
 
-#include "contact_state.hpp"
-#include "test_tools.hpp"
+#include "../contact_state.hpp"
+#include "../test_tools.hpp"
 
 namespace renodx::games::detroitbecomehuman::dlss::bug_watch {
 

@@ -15,10 +15,11 @@
 #include <span>
 #include <string_view>
 #include <type_traits>
+#include "../game_shaders.hpp"  // the game's shader hashes (Dec 10 2026)
 
 namespace renodx::games::detroitbecomehuman::taa_contract {
 
-inline constexpr std::uint32_t kShaderCrc = 0xB5506A45u;
+inline constexpr std::uint32_t kShaderCrc = renodx::games::detroitbecomehuman::game_shaders::kTemporalAa;
 inline constexpr std::array<std::uint32_t, 3u> kWorkgroupSize = {8u, 8u, 1u};
 inline constexpr std::uint32_t kConstantsBinding = 52u;
 inline constexpr std::size_t kConstantsSize = 496u;

@@ -43,7 +43,8 @@
 
 namespace renodx::games::detroitbecomehuman::dlss::glass_copy {
 
-// Contact Shadows, GI, Coloured Bounce or RT GI on at start (the glass layer copy), read once (restart to apply).
+// Contact Shadows, GI, Coloured Bounce, RT GI or RT glass (research builds) on at start (the glass layer copy), read
+// once (restart to apply).
 // The lit-image copy also needs ContactShadowsBeforeGlass.
 [[nodiscard]] bool Wanted();
 // The next functions were found (OnDeviceCreated) and Wanted().
@@ -92,5 +93,11 @@ struct FrameOpaque {
 // both in one frame (the second take records no barrier). False: none this frame, another size, or not Ready().
 [[nodiscard]] bool TakeLayer(VkCommandBuffer command_buffer, std::uint32_t width, std::uint32_t height,
                              FrameOpaque* out);
+// RT glass (Dec 8 2026) and, since Dec 9, the GI composite and the contact pass: as TakeLayer, but a copy already taken (GENERAL) is returned
+// even when the game has begun its next frame's G-buffer pass meanwhile (TakeLayer then refuses a second reader: the
+// Eden Club log showed 2 of 3 readers per frame refused). Safe because a taken copy stays GENERAL until the next copy,
+// which is recorded into a later frame's command buffer. TakeLayer's own readers (GI, the contact pass) are unchanged.
+[[nodiscard]] bool TakeLayerShared(VkCommandBuffer command_buffer, std::uint32_t width, std::uint32_t height,
+                                   FrameOpaque* out);
 
 }  // namespace renodx::games::detroitbecomehuman::dlss::glass_copy

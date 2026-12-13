@@ -31,8 +31,8 @@
 
 #include <include/reshade.hpp>
 
-#include "frame_capture.hpp"  // PqToNits, HalfToFloat, ToDisplay, WritePng, GameFolder, Encoding
-#include "sssr_state.hpp"     // the cut signals
+#include "../frame_capture.hpp"  // PqToNits, HalfToFloat, ToDisplay, WritePng, GameFolder, Encoding
+#include "../sssr_state.hpp"     // the cut signals
 
 namespace renodx::games::detroitbecomehuman::dlss::cut_pictures {
 

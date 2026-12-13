@@ -125,6 +125,10 @@ inline std::atomic<int> g_split_percent{0};
 // how many of the four a-trous passes run while RT GI feeds the GI. Default 2 since Dec 5 (the author's pick with the
 // seamless gather; was 4).
 inline std::atomic<int> g_rt_gi_svgf_passes{2};
+// SSGI's SVGF passes (Dec 10 2026, Rebuild plan Phase 1: SVGF is 4.3 of 7.5 ms; fewer passes = a look change for the author
+// to judge): test builds' dgi-gi-test.txt "ssgipasses=1-4". Default 2 since Dec 10 (the author said yes to testing 2 in
+// play; auto tests showed no visible change and GI 5.1 -> 3.6 ms; was 4).
+inline std::atomic<int> g_ssgi_svgf_passes{2};
 // RT GI grain (Dec 5 2026, test words in dgi-gi-test.txt; research in notes\RT GI noise.md):
 // "feedback=1": the first SVGF pass's output becomes the history (SVGF paper, Schied 2017; NRD ReBLUR is recurrent
 // the same way), so the blur builds up over frames. Default on since Dec 5 (the author's pick; 0 = before).
@@ -194,6 +198,13 @@ inline std::atomic<std::uint64_t> g_camera_tick_ms{0u};  // 0 = never captured
 // Read with the camera above; 0 = never read. The core add-on's Night Vision look gets it
 // through the effects add-on's exported DgiSceneExposure().
 inline std::atomic<float> g_scene_exposure{0.f};
+// Dec 12 2026 (band-aid items 11-12, notes\Workflow\Band-aids.md): g_scene_exposure is the last S_PASS any thread
+// bound that looked like the main camera, and the game renders ~4 views a frame, each scene zone with its own
+// exposure: one present read 27x (another view's). This is the exposure of the frame DLSS / FSR matched by its jitter
+// (the same S_PASS as that frame's camera snapshot, vulkan_layer camera_snapshots.inl FindCameraSnapshot), with the
+// time it was matched; 0 = none. Exported as DgiSceneExposureFrame().
+inline std::atomic<float> g_frame_exposure{0.f};
+inline std::atomic<std::uint64_t> g_frame_exposure_ms{0u};
 
 [[nodiscard]] inline std::uint64_t NowMs() noexcept {
   return static_cast<std::uint64_t>(

@@ -45,11 +45,12 @@
 #include <include/reshade.hpp>
 
 #include "../../../utils/command_action.hpp"
+#include "../game_shaders.hpp"  // the game's shader hashes (Dec 10 2026)
 
 namespace renodx::games::detroitbecomehuman::surface_capture {
 
-inline constexpr std::uint32_t kSkinPassShaderCrc = 0x64C6F05Cu;
-inline constexpr std::uint32_t kCubemapPassShaderCrc = 0x32EC9A05u;
+inline constexpr std::uint32_t kSkinPassShaderCrc = renodx::games::detroitbecomehuman::game_shaders::kSkinPass;
+inline constexpr std::uint32_t kCubemapPassShaderCrc = renodx::games::detroitbecomehuman::game_shaders::kCubemapPass;
 inline constexpr std::uint32_t kFirstBinding = 2u;
 inline constexpr std::uint32_t kTrackedBindingCount = 8u;  // set 0 bindings 2..9
 

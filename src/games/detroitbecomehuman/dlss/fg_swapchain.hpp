@@ -167,6 +167,11 @@ std::string StatusText();
 // the frame limit (frame_limiter.hpp).
 bool GeneratingNow();
 
+// Dec 10 2026 review: the peak brightness the tone mapper really uses (Auto = the display's detected peak, or the
+// Manual value), from the overlay's peak-brightness resolution. AMD frame generation reads the HDR10 back buffer with
+// it; before, it read only the Manual key (ToneMapPeakNits). 0 = not known yet (then the ini key is used).
+void SetEffectivePeakNits(float nits);
+
 // NVIDIA DLSS frame generation: what Streamline gets as vkGetDeviceProcAddr. The layer
 // below ReShade (as AMD's calls), with Streamline's calls on shared queues taking the
 // queue's lock, the loader's data written into its queues and command buffers, and the
@@ -205,6 +210,7 @@ inline void OnGameSubmit(VkCommandBuffer) {}
 inline void OnHdrPass(VkCommandBuffer, bool, const HudLessEncoding&) {}
 inline std::string StatusText() { return {}; }
 inline bool GeneratingNow() { return false; }
+inline void SetEffectivePeakNits(float) {}
 inline PFN_vkGetDeviceProcAddr StreamlineDeviceProcAddr() { return nullptr; }
 inline VkPhysicalDevice ApplicationPhysicalDevice() { return VK_NULL_HANDLE; }
 inline std::string VideoMemoryText() { return {}; }

@@ -113,6 +113,16 @@ inline std::atomic<std::uint32_t> g_denoise_state{0u};
 // scene is splatted into it and texels that went off screen are kept (by
 // their stored world position), so rays leaving the screen can still find
 // what earlier frames showed.
+// Band-aid item 13 (Dec 12 2026, test builds): "cachelayers=2" runs the reflection cache with its second layer again
+// (2 layers turned the main menu white, "cause not found"; forced to 1 since), "cachefill=0" skips the hole-filling pass,
+// so one auto test at the main menu can show which pass brings the white. 0 = the defaults (1 layer, fill on).
+inline std::atomic<std::uint32_t> g_cache_layers_test{0u};
+inline std::atomic<std::uint32_t> g_cache_fill_test{0u};  // 0 default (on), 1 = off
+// Band-aid item 22 (Dec 12 2026): the reflection cache takes the game's camera snapshot recorded in the same game frame
+// as the SSR pass (game_frame.hpp; the frame number is exact during recording, verified Dec 12) instead of choosing one by
+// motion tolerances. Test builds' "framematch=0" goes back to the tolerance matching for an A/B.
+inline std::atomic<bool> g_frame_match{true};
+inline std::atomic<bool> g_early_exit{false};  // test builds' "sssrearly=1" (Dec 11 2026): AMD FidelityFX SSSR's low-occupancy exit (rough rays)
 inline std::atomic<bool> g_cache_sharp{false};  // read the nearest cache texel instead of a bilinear blend
 inline std::atomic<bool> g_cache_enabled{false};
 inline std::atomic<int> g_cache_quality{1};         // 0 Performance (512^2), 1 Quality (1024^2), 2 Ultra (2048^2)
@@ -178,13 +188,14 @@ inline std::atomic<std::uint32_t> g_cut_source{0u};
 // The RT camera check's last confirmed jump (ssr_capture.hpp, RT builds: the frame after the cut), SteadyNowMs(); 0 =
 // none. Read only by the test build's cut pictures (cut_pictures.hpp, Dec 4 2026 night).
 inline std::atomic<std::uint64_t> g_jump_confirmed_ms{0u};
-// The frame's own camera at each DLSS / FSR evaluation (vulkan_layer.cpp CameraCutCheck, Dec 5 2026), for the
-// SSSR denoiser's reset (ssr_capture.hpp): SteadyNowMs() of the last evaluation whose camera was known, of the last one
-// where it jumped from the frame before (over 0.5 m or 20 degrees, or a new lens), and of the last one where it was
-// unknown. 0 = never. The evaluation of a frame runs after that frame's SSR pass, so the SSR pass sees last frame's.
+// The DLSS / FSR evaluations (vulkan_layer.cpp CameraCutCheck), for the reflection denoisers' reset (ssr_capture.hpp):
+// SteadyNowMs() of the last evaluation, and of the last one at which the game reset its TAA (its own cut signal, or a
+// scene load). 0 = never. The evaluation of a frame runs after that frame's SSR pass, so the SSR pass sees last
+// frame's. Dec 12 2026 (root cause B, notes\Features\Camera cuts.md; 228 session logs): during play every game TAA
+// reset was a real camera jump, and the game's reflection-only history drops (34) never were, so the denoisers restart
+// when the game's TAA reset follows its reflection drop, not at a camera move over 0.5 m / 20 deg (that check is gone).
 inline std::atomic<std::uint64_t> g_frame_camera_ms{0u};
-inline std::atomic<std::uint64_t> g_frame_jump_ms{0u};
-inline std::atomic<std::uint64_t> g_frame_unknown_ms{0u};
+inline std::atomic<std::uint64_t> g_frame_game_reset_ms{0u};
 // "stillkeep=1" (test builds, Dec 4 2026 night; Off by default): the upscaler keeps its history when the game resets it
 // but the frame's own camera did not jump (vulkan_layer.cpp BridgeEvaluate). Cut pictures showed such a reset while
 // walking (no camera change) followed by one smeared frame.
@@ -198,15 +209,10 @@ inline std::atomic<bool> g_keep_still_reset{false};
 inline std::atomic<bool> g_game_reflection_reset_pending{false};
 inline std::atomic<std::uint32_t> g_game_reflection_resets{0u};  // for the log
 
-// Setting "Reset History at Camera Cuts" (UpscalerCutReset; Every Cut by default since 2026-11-30,
-// the author's call; Game = off). The game's TAA keeps
-// its history through some camera cuts its SSR temporal filter does notice (camera-cut check,
-// 2026-11-30: 2 of 4 cuts). When on, ssr_capture.hpp reads that filter's history weight at every
-// frame (whether or not our reflections are on) and stores the time of a cut here; the DLSS / FSR
-// evaluation of the same frame (vulkan_layer.cpp BridgeEvaluate, recorded later on the same
-// thread) takes it and resets DLSS / FSR, the GI and frame generation with it.
-inline std::atomic<bool> g_upscaler_cut_reset{false};  // set from the setting at startup (SyncSssrSettings)
-inline std::atomic<std::uint64_t> g_game_cut_pending_ms{0u};  // SteadyNowMs() of an untaken cut; 0 = none
+// "Reset History at Camera Cuts" (UpscalerCutReset) was removed Dec 12 2026: it reset DLSS / FSR, GI and frame
+// generation when the game dropped its reflection history, on the Nov 30 belief that the game's TAA keeps its history
+// through some cuts. No log since shows that: during play all 34 reflection-only drops came with no camera jump, and
+// every real cut came with the game's own TAA reset (notes\Features\Camera cuts.md "Root cause B").
 
 [[nodiscard]] inline std::uint64_t SteadyNowMs() noexcept {
   return static_cast<std::uint64_t>(

@@ -200,7 +200,7 @@ layout(push_constant, std430) uniform DgiPushData
     DgiShaderInjectData shader_injection;
 } dgi_push;
 
-const int kDgiOcclusionSteps = 8;
+const int kDgiOcclusionSteps = 12;  // Dec 11 2026: was 8 (thin blockers were missed on some frames)
 const float kDgiHorizonBias = 0.05;  // radians: ignores depth noise on flat surfaces
 // Something more than this (times Radius) in front of the reflected ray, seen from the camera,
 // is a thin object the ray passes behind (legs in front of the floor behind them): not a blocker.
@@ -300,9 +300,12 @@ float DgiCubemapVisibility(vec2 cs0, vec3 P, vec3 R, float roughness, float radi
     float length_px = length(delta * 0.5 * abs(vp.zw) * size_f);
     if (length_px < 2.0) return 1.0;
 
-    // Interleaved gradient noise, moved each frame by the game's own noise offset (DLSS / TAA
-    // average it out).
-    vec2 noise_px = gl_FragCoord.xy + vec2(_836.g_cbIBLPass._viNoiseOffset.xy);
+    // Interleaved gradient noise per pixel, the same every frame (Dec 11 2026, the author: "cubemap
+    // occlusion is causing strange flickering shadows" on a dark wall behind a sculpture's thin
+    // branches): moved each frame by the game's noise offset, a sample landed on a thin branch on
+    // some frames and missed it on others, and DLSS cannot steady that (the pattern does not
+    // follow its jitter). A fixed pattern with more steps keeps each pixel's answer steady.
+    vec2 noise_px = gl_FragCoord.xy;
     float noise = fract(52.9829189 * fract(dot(noise_px, vec2(0.06711056, 0.00583715))));
     float min_t = 1.5 / length_px;
 

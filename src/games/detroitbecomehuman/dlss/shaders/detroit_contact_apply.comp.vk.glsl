@@ -140,11 +140,9 @@ const float kLampRayPixels = 48.0;  // contact::kLampRayPixels: the longest lamp
 // that flips every frame swings by ~14 % of its change instead of all of it; a new shadow is three-quarters in after 5
 // frames).
 const float kLampSmoothFrames = 4.0;
-// A darkening may grow by at most this much per frame (ours). Dec 2 ~3:00 pm it was the only limit (fading was free):
-// the black flicker mostly stopped, but a frame that wrongly lit an area then took 4 frames to darken again, so the
-// same events showed as white flicker ("now im noticing white flickering"). Fading is limited too now, by u.sun.w
-// (RtPocShadowFade, 0.25; 1 = free).
-const float kDarkeningGrowth = 0.25;
+// Dec 12 2026 (band-aid item 19): a darkening may change per frame by at most u.sun.w both ways (contact_state.hpp
+// kFilterFadeLimit, 1 = no limit, the default now; RtPocShadowFade = 0.25 the old limits). The old fixed growth limit
+// 0.25 (Dec 2) and the fade limit after it were for one-frame sun outliers whose cause was fixed that day.
 // RT sun smoothing (filter bit 2, Dec 7 2026): the share of this frame's darkening in the blend with last frame's
 // (reprojected and depth-tested by the history pass): 0.5 halves the one-ray-per-pixel noise at about one frame of lag.
 const float kRtSunBlend = 0.5;
@@ -781,10 +779,10 @@ void main() {
       }
       if ((filter_modes & 4) != 0 && u.normal_info.z >= 0.0) darkening = mix(last, darkening, kRtSunBlend);
       if ((filter_modes & 1) != 0) {
-        // Flicker filter, second step: within kDarkeningGrowth more and u.sun.w less than last frame here.
+        // Flicker filter, second step: within u.sun.w of last frame here (1 = no limit, the default since Dec 12).
         // normal_info.z negative: hold (the sun jumped this frame, likely another camera's capture): last frame's.
-        darkening = u.normal_info.z < 0.0 ? last
-                                           : clamp(darkening, last - clamp(u.sun.w, 0.0, 1.0), last + kDarkeningGrowth);
+        const float change_limit = clamp(u.sun.w, 0.0, 1.0);
+        darkening = u.normal_info.z < 0.0 ? last : clamp(darkening, last - change_limit, last + change_limit);
       }
     }
     imageStore(HistoryRW, pixel, vec4(h.x, darkening, h.z, h.w));

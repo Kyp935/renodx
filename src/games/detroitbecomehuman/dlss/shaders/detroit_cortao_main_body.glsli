@@ -1,0 +1,274 @@
+// Detroit CORTAO shared code (main pass, part 1) - part of the RenoDX Detroit: Become Human add-on.
+// Rebuild Phase 4 (Dec 11 2026): the lines the AO copy (detroit_cortao_*) and the SSGI copy (detroit_ssgi_cortao_*)
+// had identical, moved here unchanged and #included at the same place (the compiled SPIR-V is unchanged). Derived
+// from CORTAO by Isheden (MIT, LICENSE-CORTAO.md).
+
+//Preprocessor checks
+
+#ifndef CORTAO_PERSPECTIVE_PROJECTION
+	#define CORTAO_PERSPECTIVE_PROJECTION 0
+#endif
+
+#ifndef CORTAO_ORTHOGRAPHIC_PROJECTION
+	#define CORTAO_ORTHOGRAPHIC_PROJECTION 0
+#endif
+
+#if CORTAO_PERSPECTIVE_PROJECTION && CORTAO_ORTHOGRAPHIC_PROJECTION
+	#error "Please define exactly one of CORTAO_PERSPECTIVE_PROJECTION and CORTAO_ORTHOGRAPHIC_PROJECTION to 1"
+#endif
+
+#if !CORTAO_PERSPECTIVE_PROJECTION && !CORTAO_ORTHOGRAPHIC_PROJECTION
+	#error "Please define exactly one of CORTAO_PERSPECTIVE_PROJECTION and CORTAO_ORTHOGRAPHIC_PROJECTION to 1"
+#endif
+
+#ifndef CORTAO_SAMPLE_COUNT
+	#error "Pleased define CORTAO_SAMPLE_COUNT to the number of samples to do per pixel."
+#endif
+
+#if CORTAO_SAMPLE_COUNT < 1
+	#error "CORTAO_SAMPLE_COUNT must be at least 1."
+#endif
+
+#ifndef CORTAO_RAY_COUNT
+	#error "Please define CORTAO_RAY_COUNT to the number of rays to simulate. Valid values are 8 to 32, inclusive. A good default is 16. If using CORTAO_OCCLUDER_LOOKUP_TABLE, this must match what the lookup table contains."
+#endif
+
+#if CORTAO_RAY_COUNT < 8 || CORTAO_RAY_COUNT > 32
+	#error "CORTAO_RAY_COUNT must be between 8 and 32, inclusive."
+#endif
+
+
+#ifndef CORTAO_OCCLUDER_LOOKUP_TABLE
+	#define CORTAO_OCCLUDER_LOOKUP_TABLE 0
+#endif
+
+#ifndef CORTAO_BENT_NORMAL_LOOKUP_TABLE
+	#define CORTAO_BENT_NORMAL_LOOKUP_TABLE 0
+#endif
+
+
+#ifndef CORTAO_DEBUG_HOOKS
+	#define CORTAO_DEBUG_HOOKS 0
+#endif
+
+
+//Functions to implement
+
+cortao_half3 cortao_loadNormal(cortao_int2 pixelCoords);
+
+cortao_uint cortao_samplePackedData(cortao_float2 texCoords, cortao_float mipmap);
+
+#if CORTAO_OCCLUDER_LOOKUP_TABLE
+	cortao_uint cortao_sampleOccluderLookupTable(cortao_float3 texCoords);
+#endif
+
+#if CORTAO_BENT_NORMAL_LOOKUP_TABLE
+	cortao_half3 cortao_loadBentNormalLookupTable(cortao_uint rayBits);
+#endif
+
+void cortao_writeResult(cortao_int2 pixelCoords, cortao_half occlusion, cortao_half3 bentNormal, cortao_half3x3 tangentSpaceTransform, cortao_uint rayBits);
+
+
+#if CORTAO_DEBUG_HOOKS
+	void cortao_debugCenterPixel(cortao_float3 position, cortao_float3 normal, cortao_float radius);
+	void cortao_debugCulledOccluder(cortao_uint index, cortao_float3 occluderPosition);
+	void cortao_debugPassedOccluder(cortao_uint index, cortao_float3 occluderPosition, cortao_float3 occluderNormal, cortao_float occluderRadius, cortao_uint rayBits);
+#endif
+
+
+
+//Public structs
+
+struct CORTAOMainPassParameters {
+	
+	cortao_uint packedResolution;
+	cortao_uint randomSeed;
+	cortao_float normalBias;
+	cortao_float radius;
+	
+	cortao_float4 unprojectParams;
+
+	cortao_float4 projectionParams;
+	
+	cortao_float maxApparentCircleRadiusCoefficient;
+	cortao_float mipBias;
+	cortao_float inverseMaxSlopeCompensation;
+	cortao_float backfaceThreshold;
+	
+	cortao_float backfaceBoost;
+	cortao_uint _padding0;
+	cortao_uint _padding1;
+	cortao_uint _padding2;
+};
+
+
+//Public functions
+
+cortao_half3 cortao_rayDirection(cortao_uint rayIndex) {
+	
+	cortao_float angle = cortao_float(rayIndex) * CORTAO_GOLDEN_ANGLE;
+	cortao_float radius = sqrt((cortao_float(rayIndex) + 0.5) / cortao_float(CORTAO_RAY_COUNT));
+	cortao_half3 rayDirection = cortao_half3(cos(angle) * radius, sin(angle) * radius, sqrt(cortao_float(1.0) - radius*radius));
+	return rayDirection;
+}
+
+
+
+//Internal CORTAO stuff
+
+cortao_float3 cortao_unprojectWithOffset(cortao_float4 unprojectParameters, cortao_float2 texCoords, cortao_float linearDepth, cortao_float3 offset) {
+	//Lerp between the frustum corner directions.
+	//Optimized by precomputing the difference between the corners, to turn it into FMA.
+	cortao_float2 direction = cortao_fma(texCoords, unprojectParameters.xy, unprojectParameters.zw);
+	
+	#if CORTAO_PERSPECTIVE_PROJECTION
+		//Calculate the view space direction as direction * depth. 
+		//Also add an optional offset here, as it's free to do with FMA.
+		return cortao_fma(cortao_float3(direction, -1.0), cortao_float3(linearDepth, linearDepth, linearDepth), offset);
+	#else
+		//For orthographic projections, the "direction" is really the starting XY coordinates, and only Z is affected by depth.
+		return cortao_float3(direction, -linearDepth) + offset;
+	#endif
+}
+
+cortao_float3 cortao_unproject(cortao_float4 unprojectParameters, cortao_float2 texCoords, cortao_float linearDepth) {
+	return cortao_unprojectWithOffset(unprojectParameters, texCoords, linearDepth, cortao_float3(0, 0, 0));
+}
+
+
+cortao_uint cortao_computeRayOcclusion(
+			cortao_float offsetDither,
+			cortao_float3x3 offsetTransform, 
+			cortao_half3x3 tangentSpaceTransform, 
+			cortao_float mipBias, 
+			cortao_float3 viewPosition, 
+			cortao_half3 normal, 
+			cortao_half3 viewDirection, 
+			cortao_float maxRadius,
+			CORTAOMainPassParameters params
+) {
+	
+	cortao_uint rayBits = 0u;
+	
+	//Hack to preload the occluder lookup table descriptor, which is marginally faster at higher sample counts.
+	#if CORTAO_OCCLUDER_LOOKUP_TABLE && CORTAO_SAMPLE_COUNT > 4
+		rayBits = cortao_sampleOccluderLookupTable(cortao_float3(0, 0, 0));
+	#endif
+	
+
+	//Don't unroll if we have too many samples, to prevent driver compilers from croaking.
+	#if CORTAO_SAMPLE_COUNT <= 64
+	cortao_unroll
+	#endif
+	for(cortao_uint i = 0u; i < kSampleCount; i++) {
+		
+		//these are constant for an unrolled loop, so free
+		
+		//Calculate the golden angle spiral direction
+		cortao_float a = cortao_float(i) * CORTAO_GOLDEN_ANGLE;
+		cortao_float2 spiral = cortao_float2(cos(a), sin(a));
+
+		cortao_float inverseSampleCount = 1.0 / cortao_float(kSampleCount);
+	
+		//The skew is how much we suck the sample distribution into the center.
+		cortao_float skew = 3.5;
+		
+		//Calculate an inner and outer radius for this sample. Dithering is used to choose a radius between these two values.
+		cortao_float innerRadius = pow((cortao_float(i) + 0.0) * inverseSampleCount, skew*0.5);
+		cortao_float outerRadius = pow((cortao_float(i) + 1.0) * inverseSampleCount, skew*0.5);
+		
+		//Precompute the inner and outer spiral positions. The dithered position will lie somewhere on a lerp between the two.
+		cortao_float2 innerSpiral = cortao_float2(spiral * innerRadius);
+		cortao_float2 outerSpiral = cortao_float2(spiral * outerRadius);
+
+		//Calculate the area of the sampling circle that the sample is randomly moved over,
+		//based on both a random rotation and a random radius dither to form a circular strip.
+		//The weight is sqaure-rooted to account for the fact that the weight is applied to a radius, rather than an area. 
+		cortao_float sampleArea = outerRadius*outerRadius - innerRadius*innerRadius;
+		cortao_float sampleWeight = sqrt(sampleArea); //The square root of the percentage of the area of the circle that the sample can be placed in
+
+		//The mip level depends on how far away we are from the center.
+		cortao_float sampleMipmap = log2(outerRadius);
+		
+		//dynamic stuff from here on
+		
+		//Optimized lerp between the inner and outer sample positions based on a random dither value. 
+		cortao_float2 sampleOffset = cortao_fma(outerSpiral - innerSpiral, cortao_float2(offsetDither, offsetDither), innerSpiral);
+		
+		//Apply the sample transformation matrix and do a perspective division.
+		cortao_float3 projectedCoords = cortao_mul(offsetTransform, cortao_float3(sampleOffset, 1.0));
+		cortao_float2 sampleCoords = projectedCoords.xy;
+		#if CORTAO_PERSPECTIVE_PROJECTION
+			sampleCoords /= projectedCoords.z;
+		#endif
+		
+		//Add the precomputed mip bias and the per-sample mip level together to get our mip level, based on logarithmic identities.
+		cortao_float mipmap = mipBias + sampleMipmap;
+		
+		//Sample the center pixel, and unpack depth only for now.
+		cortao_uint packedData = cortao_samplePackedData(sampleCoords, mipmap);
+		cortao_float sampleDepth = cortao_unpackDepth(packedData);
+		
+		//Calculate this sample's view space position relative to the center pixel.
+		cortao_float3 dPos = cortao_unprojectWithOffset(params.unprojectParams, sampleCoords, sampleDepth, -viewPosition);
+		
+		//Do an early out if the sample ends up outside the hemisphere (radius and normal check).
+		//Skybox samples and samples outside the screen have a linear depth of 0.0, which is always outside the hemisphere.
+		cortao_float lengthSqrd = dot(dPos, dPos);
+		if(lengthSqrd < maxRadius*maxRadius && dot(dPos, cortao_float3(normal)) > 0.0) {
+			
+			//Calculate the occluder direction.
+			cortao_float inverseLength = cortao_inverseSqrt(lengthSqrd);
+			cortao_half3 direction = cortao_half3(dPos * inverseLength);
+
+			//Unpack the sample normal from the packed data we already read.
+			cortao_half3 sampleNormal = cortao_decodeNormal(packedData);
+			
+			//Calculate the slope compensation weight and use it to calculate the normalized visual occluder radius.
+			cortao_half slopeCompensation = cortao_inverseSqrt(max(dot(sampleNormal, viewDirection), cortao_half(params.inverseMaxSlopeCompensation)));			
+			cortao_float occluderRadius = (maxRadius * sampleWeight) * (slopeCompensation * inverseLength);
+
+			//Heuristically check for backface occluders.
+			cortao_half sampleDot = dot(sampleNormal, direction);
+			if(sampleDot < cortao_half(params.backfaceThreshold)) {
+				//Not a backface occluder. Apply a normal offset to prevent self-occlusion.
+				//This moves the occluder circle by 1 radius into the occluder object. As this is done after occluder normalization, 
+				//Re-normalize the direction after we apply the offset to get the new direction, but keep the occluder radius the same.
+				cortao_half adjustedOffset = cortao_half(-occluderRadius) / cortao_half(max(1.0 - occluderRadius * occluderRadius * 0.5, 0.000001));
+				direction = normalize(cortao_fma(sampleNormal, cortao_half3(adjustedOffset, adjustedOffset, adjustedOffset), direction));
+			} else {
+				//This is a backface occluder. Don't do the normal offset, and optionally boost the slope compensation to avoid light leaking.
+				occluderRadius *= cortao_lerp(cortao_half(1.0), slopeCompensation, cortao_half(params.backfaceBoost));
+			}
+
+			//Transform the occluder direction into the ray tracing tangent space.
+			cortao_half3 hemisphereDirection = cortao_mul(direction, tangentSpaceTransform);
+			
+			cortao_uint occluderRayBits;
+			#if CORTAO_OCCLUDER_LOOKUP_TABLE
+			
+				//Encode the normal as a spheremap projection, which is used as the lookup coordinates together with the occluder radius.
+				cortao_half mul = cortao_inverseSqrt(cortao_fma(hemisphereDirection.z, cortao_half(8.0), cortao_half(8.0)));
+				cortao_half2 sphereMapCoordinates = cortao_fma(hemisphereDirection.xy, cortao_half2(mul, mul), cortao_half2(0.5, 0.5));
+				cortao_float3 lookupCoords = cortao_float3(sphereMapCoordinates, occluderRadius * sqrt(0.5));
+				
+				//Sphere map projection fails if the tangent space direction is (0, 0, -1), so ignore the invalid sample we do in that case.
+				occluderRayBits = cortao_sampleOccluderLookupTable(lookupCoords) & (hemisphereDirection.z > cortao_half(-0.99) ? 0xFFFFFFFFu : 0u);
+			#else
+			{
+				
+				//Calculate the angular size of the occluder. This wraps the occluder around the hemisphere,
+				//matching the occluded area of the hemisphere with the area of the circle linearly, to improve the scalability of CORTAO.
+				cortao_half occluderCosAngle = cortao_half(max(0.0, 1.0 - occluderRadius * occluderRadius * 0.5));
+				
+				//Manually check each ray against hte occluder's angular size.
+				occluderRayBits = 0u;
+				for(cortao_uint j = 0u; j < CORTAO_RAY_COUNT; j++) {
+					cortao_half3 rayDirection = cortao_rayDirection(j);
+					if(dot(rayDirection, hemisphereDirection) > occluderCosAngle) {
+						occluderRayBits |= 1u << j; 
+					}
+				}
+			}
+			#endif
+			

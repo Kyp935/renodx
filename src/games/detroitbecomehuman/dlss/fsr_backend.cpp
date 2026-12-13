@@ -553,7 +553,9 @@ void RecordLayoutFixes(
     const std::vector<LayoutFix>& fixes,
     bool restore) {
   if (fixes.empty()) return;
-  std::vector<VkImageMemoryBarrier> barriers;
+  // Dec 10 2026 review: reused per thread instead of a new heap allocation every frame.
+  static thread_local std::vector<VkImageMemoryBarrier> barriers;
+  barriers.clear();
   barriers.reserve(fixes.size());
   for (const auto& fix : fixes) {
     barriers.push_back({
@@ -982,7 +984,8 @@ NVSDK_NGX_Result EvaluateFeature(
     return NVSDK_NGX_Result_FAIL_NotInitialized;
   }
 
-  std::vector<LayoutFix> fixes;
+  static thread_local std::vector<LayoutFix> fixes;  // Dec 10 2026 review: reused, not allocated per frame
+  fixes.clear();
   const auto color_state = ResolveState(*info->color, false, &fixes);
   const auto depth_state = ResolveState(*info->depth, false, &fixes);
   const auto motion_state = ResolveState(*info->motion_vectors, false, &fixes);

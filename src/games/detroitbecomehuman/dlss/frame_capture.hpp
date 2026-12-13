@@ -36,6 +36,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -151,6 +152,7 @@ struct Job {
   Encoding encoding = Encoding::kUnknown;
   std::string format_name;
   std::string note;
+  std::array<std::uint32_t, 4> region = {};      // "region=x,y,w,h": an area measured on its own (Dec 9 2026)
   std::filesystem::path folder;
   std::vector<std::uint8_t> raw;                 // one back buffer copy
   std::vector<float> luma[3];                    // perceptual brightness of the last 3 frames (frame n in [n % 3])
@@ -209,6 +211,7 @@ inline std::uint32_t g_cut_at = 10u;
 // back to it).
 inline int g_save_cam = 0;
 inline bool g_flash_wanted = false;  // "flash=1": find one-frame flashes (Job::flash)
+inline std::array<std::uint32_t, 4> g_next_region = {};  // "region=x,y,w,h" of the next capture (Dec 9 2026)
 inline void SaveCameraIfAsked() {
   if (g_save_cam == 0) return;
   camera_freeze::g_save_slot.store(g_save_cam, std::memory_order_release);
@@ -1038,6 +1041,7 @@ inline bool Start(reshade::api::effect_runtime* runtime, reshade::api::swapchain
   job->height = desc.texture.height;
   job->frames_wanted = std::clamp(frames, kMinFrames, kMaxFrames);
   job->note = note;
+  job->region = g_next_region;
   switch (format) {
     case reshade::api::format::r10g10b10a2_unorm:
       job->encoding = space == reshade::api::color_space::hdr10_pq ? Encoding::kPq10 : Encoding::kUnknown;
@@ -1523,6 +1527,36 @@ inline void Finish(std::unique_ptr<Job> job) {
                       100.0 * static_cast<double>(flicker_pixels) / judged, share_of);
   text += std::format("Average reversal rate of the changing pixels: {:.3f} (steady motion ~0, random flicker ~0.5+)\n",
                       moving_pixels != 0u ? rate_sum / static_cast<double>(moving_pixels) : 0.0);
+  // Dec 9 2026 evening: "region=x,y,w,h" (screen pixels) measures one area on its own (e.g. hair seen through glass).
+  // Dec 11 2026: with pan compensation too (the region is in the last frame's pixels; only pixels followed for at least
+  // min_track frames count, as for the whole screen).
+  if (job->region[2] > 0u && job->region[3] > 0u) {
+    const std::uint32_t x0 = std::min(job->region[0], w - 1u), y0 = std::min(job->region[1], h - 1u);
+    const std::uint32_t x1 = std::min(w, x0 + job->region[2]), y1 = std::min(h, y0 + job->region[3]);
+    double change_sum = 0.0;
+    std::size_t region_pixels = 0u, region_moving = 0u, region_flicker = 0u, region_specks = 0u, region_sparks = 0u;
+    for (std::uint32_t y = y0; y < y1; ++y) {
+      for (std::uint32_t x = x0; x < x1; ++x) {
+        const std::size_t i = static_cast<std::size_t>(y) * w + x;
+        const std::uint32_t tracked = job->compensate ? job->tracked[i] : 0u;
+        if (job->compensate && tracked < min_track) continue;
+        const float change = job->compensate ? job->sum_change[i] / static_cast<float>(tracked) : job->sum_change[i] / pairs;
+        change_sum += change;
+        ++region_pixels;
+        region_specks += brief_speck_hits[i];
+        region_sparks += brief_spark_hits[i];
+        if (change < kChange) continue;
+        ++region_moving;
+        const float rate = job->compensate ? job->flips[i] / static_cast<float>(tracked - 1u) : job->flips[i] / turns;
+        if (rate >= 0.3f) ++region_flicker;
+      }
+    }
+    const double n = static_cast<double>(std::max<std::size_t>(1u, region_pixels));
+    text += std::format("Region x {} y {} w {} h {}: average change per frame {:.5f}; changing pixels {:.2f} %; flickering "
+                        "pixels {:.3f} %; brief dark specks {}, brief sparks {}\n",
+                        x0, y0, x1 - x0, y1 - y0, change_sum / n, 100.0 * region_moving / n,
+                        100.0 * region_flicker / n, region_specks, region_sparks);
+  }
   text += std::format("Sparks (a pixel {:.2f} brighter than all 8 neighbours): {} brief (1-2 frames: the problem), {} "
                       "steady (3+ frames: stars, lamps, neon; not a problem), {} undecided (first / last frames, "
                       "screen edge)\n",
@@ -1661,6 +1695,11 @@ inline void OnPresent(reshade::api::effect_runtime* runtime, reshade::api::swapc
         g_cut_at = 10u;
         g_save_cam = 0;
         g_flash_wanted = body.find("flash=1") != std::string::npos;
+        g_next_region = {};
+        if (const auto at = body.find("region="); at != std::string::npos) {
+          unsigned rx = 0u, ry = 0u, rw = 0u, rh = 0u;
+          if (std::sscanf(body.c_str() + at + 7u, "%u,%u,%u,%u", &rx, &ry, &rw, &rh) == 4) g_next_region = {rx, ry, rw, rh};
+        }
         if (const auto at = body.find("savecam="); at != std::string::npos) {
           g_save_cam = std::clamp(static_cast<int>(std::strtol(body.c_str() + at + 8u, nullptr, 10)), 0, 3);
         }

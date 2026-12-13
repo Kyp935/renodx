@@ -62,6 +62,22 @@ add_dependencies(
   detroitbecomehuman-effects
   detroitbecomehuman_dlss_embedded-shaders
 )
+# Reproducible builds (Dec 10 2026, the author: "same source, same hashes"): the same source now gives a byte-identical
+# effects add-on (release, RT and test), so a hash in the notes proves what is installed and an unchanged hash proves
+# an unchanged build. The core add-on still differs per build ON PURPOSE: its menu shows "Build: <date> <time>"
+# (addon.cpp, RenoDX utils/date.hpp from __DATE__ / __TIME__).
+# - RenoDX's resource.rc stamps the configure time as the file version (0.YYYY.MMDD.HHMM) unless VER_FILEVERSION is
+#   defined: use DGI's version instead (keep it equal to the launcher's AssemblyVersion at each release).
+# - Linker /Brepro: no timestamp in the PE header, PDB GUID from a hash. NOT the compiler's /Brepro: clang then blanks
+#   __DATE__, and date.hpp's constants stop compiling (tried Dec 10).
+set(DGI_FILE_VERSION "1,0,3,0")
+set(DGI_FILE_VERSION_STR "1.0.3.0")
+foreach(dgi_target detroitbecomehuman detroitbecomehuman-effects)
+  target_compile_definitions(${dgi_target} PRIVATE
+    "VER_FILEVERSION=${DGI_FILE_VERSION}"
+    "VER_FILEVERSION_STR=\"${DGI_FILE_VERSION_STR}\"")
+  target_link_options(${dgi_target} PRIVATE /Brepro)
+endforeach()
 target_compile_definitions(
   detroitbecomehuman-effects PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
 )

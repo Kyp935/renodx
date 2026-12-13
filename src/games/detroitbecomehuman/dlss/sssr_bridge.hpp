@@ -64,8 +64,12 @@ struct SssrDenoiseDispatchInfo {
 // several snapshots match, the one within 0.3 mm / 0.002 deg of this camera wins. With a still camera
 // the game's other views that hold still match too (Dec 4 2026, RT builds: a third of the frames at
 // the author's glass wall took another view's camera, and the off-screen reflections dropped out).
+// `game_frame` (Dec 12 2026, band-aid item 22; nullptr = unknown, as before): the game frame the SSR pass is recorded in
+// (game_frame::Read). Then only snapshots last seen in that frame count (no age limit), and `frame_matched` (optional)
+// says the result is that frame's own camera.
 [[nodiscard]] bool GameCameraForSsrFrame(const float* view_to_prev, float* view, float* inv_view,
-                                         const double* prefer_inv_view = nullptr);
+                                         const double* prefer_inv_view = nullptr,
+                                         const std::uint32_t* game_frame = nullptr, bool* frame_matched = nullptr);
 
 // RT builds' camera check (Dec 4 2026 night; the author's frozen camera showed "jumps" of 15.87 m / 81 deg every 25-45 s
 // while frame generation's camera chain never broke): is a snapshot far from the followed camera another view the game

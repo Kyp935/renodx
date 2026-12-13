@@ -44,6 +44,14 @@ layout(set = 2, binding = 5, std430) readonly buffer RtSceneFrame {
   float ghost_reach;      // m: ghosts whose nearest point is further from the camera are left out (0 = all)
   float tan_half_x;  // Dec 8 2026: the game's camera, tan of half the field of view (0 = not known): remembered
   float tan_half_y;  // copies wholly inside the view cast no RT sun shadow (ghost_append)
+  // Dec 12 2026 (root cause C, notes\Workflow\Band-aids.md): the camera remembered objects are stored and placed with:
+  // the game's exact view of this fill's frame (its own S_PASS _mView, the frame of the on-screen instances'
+  // _mModelView), so a stored world matrix is the game's real world. inv_view / view above are the RT pass's chained
+  // camera (last frame's x the SSR pass's view-to-previous motion), which drifts by ~2 cm + 0.3 % of the distance
+  // while walking: stored copies then sat a few cm off their objects. Test builds' "ghostcam=0": the chained camera
+  // here too (as before); without the game's view for the fill's frame the chained camera is used (logged).
+  mat4 ghost_inv_view;
+  mat4 ghost_view;
 } rt_frame;
 
 struct RtGhost {
@@ -101,6 +109,9 @@ layout(set = 2, binding = 6, std430) buffer RtGhostState {
   // too fast). Read back by the CPU: the mesh store drops meshes the remembered objects still use last
   // (rt_poc.cpp EvictLeastUsed). Not cleared with the table.
   uint ghost_used_fill[kGhostIds];
+  // Native RT step 1 hold (Dec 8 2026; rt_poc.cpp kSmapHoldOffset): per slot an off-screen object's world matrix rows
+  // (0-2) and [3].x = the fill that wrote it (uint bits; 0 = never). detroit_rt_scene_instances writes and reads them.
+  vec4 smap_hold[4096u * 4u];
 } rt_ghost_state;
 
 // The importance bucket of a ghost (higher = more important): half-octave steps of radius / distance.

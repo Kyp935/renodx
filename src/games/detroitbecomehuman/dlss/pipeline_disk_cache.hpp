@@ -32,6 +32,7 @@
 #include <format>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace renodx::games::detroitbecomehuman::dlss::pipeline_disk_cache {
@@ -241,12 +242,33 @@ inline void NoteCreated(const void* code = nullptr, std::size_t code_bytes = 0u)
 }
 
 // From the present handler: saves once no new pipeline came for 5 s.
+// Dec 10 2026 review: the save (reading the cache, writing the file with write-through) ran on the present thread and
+// could cost that frame a hitch. It now runs on a short-lived worker thread (one at a time; the add-on module stays
+// loaded for the process). Forget (device destroy) takes the same lock, so the two never overlap.
+inline std::atomic<bool> g_save_running{false};
 inline void SaveIfIdle() {
   auto& s = Shared();
   if (!s.dirty.load(std::memory_order_acquire)) return;
   if (GetTickCount64() - s.last_create_ms.load(std::memory_order_acquire) < kSaveAfterIdleMs) return;
-  const std::lock_guard lock(s.mutex);
-  SaveLocked(s, "5 s after the last one");
+  bool expected = false;
+  if (!g_save_running.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
+  try {
+    std::thread([] {
+      auto& shared = Shared();
+      {
+        const std::lock_guard lock(shared.mutex);
+        SaveLocked(shared, "5 s after the last one");
+      }
+      g_save_running.store(false, std::memory_order_release);
+    }).detach();
+  } catch (...) {
+    // No thread: save here, as before.
+    {
+      const std::lock_guard lock(s.mutex);
+      SaveLocked(s, "5 s after the last one");
+    }
+    g_save_running.store(false, std::memory_order_release);
+  }
 }
 
 // From destroy_device (the device is still alive there): save, then drop the cache.

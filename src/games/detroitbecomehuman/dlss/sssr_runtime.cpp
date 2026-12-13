@@ -14,6 +14,7 @@
 #include <cstring>
 #include <format>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <span>
 #include <string>
@@ -32,12 +33,19 @@
 #include "embed/detroit_sssr_trace.h"
 #ifdef DETROIT_RT_POC
 #include "embed/detroit_rt_gi.h"
+#include "embed/detroit_rt_glass.h"  // RT glass (Dec 8 2026)
+#include "gpu_crash.hpp"  // RT glass pass marks (Dec 9 2026)
+#include "embed/detroit_rt_glass_fog.h"  // RT glass with the game's fog (Dec 8 2026, second pass)
+#include "embed/detroit_rt_dfg_copy.h"  // RT glass: DGI's copy of the game's DFG LUT (Dec 9 2026)
+#include "embed/detroit_rt_glass_temporal.h"  // RT glass history (Dec 9 2026 evening)
 #include "embed/detroit_rt_memory_fill.h"
 #include "embed/detroit_rt_memory_resolve.h"
 #include "embed/detroit_rt_reflect.h"
 #include "embed/detroit_rt_reflect_aim.h"
 #include "embed/detroit_rt_reflect_aim_leaf.h"
 #include "embed/detroit_rt_reflect_leaf.h"
+#include "embed/detroit_rt_reflect_aim_leaf_nogi.h"  // Dec 10 2026: set 4 without the game's GI bindings
+#include "embed/detroit_rt_reflect_leaf_nogi.h"
 #include "rt_poc.hpp"
 #endif
 
@@ -75,9 +83,26 @@ alignas(std::uint32_t) constexpr auto kRtReflectAimSpirv =
     ToSpirvWords(__detroit_rt_reflect_aim_base);
 // ... with see-through leaves (Dec 8 2026, RtPocLeaves): set 4 is the game's bindless set (rt::LeafSetForFrame).
 alignas(std::uint32_t) constexpr auto kRtReflectLeafSpirv = ToSpirvWords(__detroit_rt_reflect_leaf_base);
+// RT glass (Dec 8 2026, RtPocGlass): the glass pass, recorded right after the trace with the aimed leaf layout.
+alignas(std::uint32_t) constexpr auto kRtGlassSpirv = ToSpirvWords(__detroit_rt_glass_base);
+static_assert(kRtGlassSpirv.front() == UINT32_C(0x07230203));
+// ... with the game's fog (Dec 8 2026, second pass): reads the game's fog volume (set 4 = its bindless set, b18), for
+// layouts where b18 got the compute stage (rt::LeafBinding::fog).
+alignas(std::uint32_t) constexpr auto kRtGlassFogSpirv = ToSpirvWords(__detroit_rt_glass_fog_base);
+// ... DGI's copy of the game's DFG LUT (Dec 9 2026).
+alignas(std::uint32_t) constexpr auto kRtDfgCopySpirv = ToSpirvWords(__detroit_rt_dfg_copy_base);
+static_assert(kRtDfgCopySpirv.front() == UINT32_C(0x07230203));
+// ... the glass history (Dec 9 2026 evening): this frame's glass change blended with last frame's.
+alignas(std::uint32_t) constexpr auto kRtGlassTemporalSpirv = ToSpirvWords(__detroit_rt_glass_temporal_base);
+static_assert(kRtGlassTemporalSpirv.front() == UINT32_C(0x07230203));
+static_assert(kRtGlassFogSpirv.front() == UINT32_C(0x07230203));
 alignas(std::uint32_t) constexpr auto kRtReflectAimLeafSpirv = ToSpirvWords(__detroit_rt_reflect_aim_leaf_base);
 static_assert(kRtReflectLeafSpirv.front() == UINT32_C(0x07230203));
 static_assert(kRtReflectAimLeafSpirv.front() == UINT32_C(0x07230203));
+alignas(std::uint32_t) constexpr auto kRtReflectLeafNoGiSpirv = ToSpirvWords(__detroit_rt_reflect_leaf_nogi_base);
+alignas(std::uint32_t) constexpr auto kRtReflectAimLeafNoGiSpirv = ToSpirvWords(__detroit_rt_reflect_aim_leaf_nogi_base);
+static_assert(kRtReflectLeafNoGiSpirv.front() == UINT32_C(0x07230203));
+static_assert(kRtReflectAimLeafNoGiSpirv.front() == UINT32_C(0x07230203));
 // ... and its colour memory fill (after the trace).
 alignas(std::uint32_t) constexpr auto kRtMemoryFillSpirv =
     ToSpirvWords(__detroit_rt_memory_fill_base);
@@ -132,6 +157,20 @@ constexpr VkFormat kPyramidFormat = VK_FORMAT_R32_SFLOAT;
 constexpr VkFormat kNormalFormat = VK_FORMAT_R32_UINT;
 constexpr std::uint32_t kMaxLevels = 12u;      // pyramid levels (depth level 1..12)
 constexpr std::size_t kRingSize = 4u;          // frames that may be in flight
+#ifdef DETROIT_RT_POC
+// RT glass (Dec 8 2026): set 1 binding 24 in each slot's pool; + 27 (the glass point's motion) and 29 (the steadied
+// change) since the glass history (Dec 9 2026 evening).
+constexpr std::uint32_t kGlassBindings = 5u;  // + 30 (the in-shader glass depth), 31 (the match check's object), Dec 12
+constexpr std::uint32_t kGlassFogBindings = 1u;  // RT glass fog (Dec 9 2026): set 1 binding 25 (sampler3D)
+// RT glass DFG (Dec 9 2026): set 1 binding 26 (sampler2D, DGI's copy); + 28 (the glass history, sampler2D).
+constexpr std::uint32_t kGlassDfgBindings = 2u;
+constexpr std::uint32_t kDfgSize = 128u;         // DGI's DFG copy (the LUT is smooth; sampled bilinear)
+constexpr std::uint32_t kDfgMaxCopies = 8u;      // copies per session (one per new LUT view; the LUT is static)
+#else
+constexpr std::uint32_t kGlassBindings = 0u;
+constexpr std::uint32_t kGlassFogBindings = 0u;
+constexpr std::uint32_t kGlassDfgBindings = 0u;
+#endif
 constexpr std::uint64_t kRetireRecords = 120u; // records before a replaced slot is destroyed
 constexpr VkDeviceSize kParamsSize = 256u;
 static_assert(sizeof(sssr::Constants) <= kParamsSize);
@@ -205,6 +244,9 @@ struct SssrRuntime::Impl {
     PFN_vkCmdBindDescriptorSets cmd_bind_descriptor_sets = nullptr;
     PFN_vkCmdDispatch cmd_dispatch = nullptr;
     PFN_vkCmdPipelineBarrier cmd_pipeline_barrier = nullptr;
+    PFN_vkCmdClearColorImage cmd_clear_color_image = nullptr;  // RT glass DFG copy (Dec 9 2026; optional)
+    PFN_vkCmdCopyImage cmd_copy_image = nullptr;  // in-shader glass (Dec 12 2026; optional)
+    PFN_vkCmdBlitImage cmd_blit_image = nullptr;  // in-shader glass: the change to the game's glass size (Dec 12 2026)
     PFN_vkCreateQueryPool create_query_pool = nullptr;
     PFN_vkDestroyQueryPool destroy_query_pool = nullptr;
     PFN_vkGetQueryPoolResults get_query_pool_results = nullptr;
@@ -237,6 +279,14 @@ struct SssrRuntime::Impl {
   std::array<VkPipeline, 2> rt_leaf_aim_pipelines = {};
   std::array<VkPipelineLayout, 2> rt_leaf_aim_layouts = {};
   bool rt_leaf_failed = false;
+  // RT review 10 (Dec 9 2026): leaf, aimed-leaf and glass pipelines, one per (pipeline layout, kind): made once, destroyed
+  // at teardown. Each was a single slot remade whenever the layout differed, which with several game bindless layouts
+  // and the glass pass sharing the aimed layout cache meant a new pipeline almost every frame (never freed).
+  // Key: (layout handle, kind bits: 1 aimed, 2 glass, 4 glass fog, 8 ray traced everywhere variant).
+  std::map<std::pair<std::uint64_t, std::uint32_t>, VkPipeline> rt_layout_pipelines;  // (references stay valid)
+  VkPipeline& LayoutPipeline(VkPipelineLayout layout, std::uint32_t kind) {
+    return rt_layout_pipelines[{static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(layout)), kind}];
+  }
   // ... its colour memory fill (same layout as the plain trace), and the record number it stamps.
   VkPipeline rt_memory_pipeline = VK_NULL_HANDLE;
   VkPipelineLayout rt_memory_layout = VK_NULL_HANDLE;
@@ -250,6 +300,23 @@ struct SssrRuntime::Impl {
   VkPipeline rt_gi_pipeline = VK_NULL_HANDLE;
   VkPipelineLayout rt_gi_layout = VK_NULL_HANDLE;
   bool rt_gi_failed = false;
+  // ... RT glass (Dec 8 2026; RtPocGlass): its pass (detroit_rt_glass, the aimed leaf layout), per view variant.
+  std::array<VkPipeline, 2> rt_glass_pipelines = {};
+  std::array<VkPipelineLayout, 2> rt_glass_layouts = {};
+  std::array<bool, 2> rt_glass_fog = {};  // the pipeline is the fog variant
+  bool rt_glass_failed = false;
+  // RT glass DFG (Dec 9 2026): DGI's own copy of the game's DFG LUT (trace set binding 26, cleared to 0 until copied).
+  VkImage dfg_image = VK_NULL_HANDLE;
+  VkDeviceMemory dfg_memory = VK_NULL_HANDLE;
+  VkImageView dfg_view = VK_NULL_HANDLE;
+  VkDescriptorSetLayout dfg_set_layout = VK_NULL_HANDLE;
+  VkPipelineLayout dfg_pipeline_layout = VK_NULL_HANDLE;
+  VkPipeline dfg_pipeline = VK_NULL_HANDLE;
+  VkDescriptorPool dfg_pool = VK_NULL_HANDLE;
+  std::uint32_t dfg_copies = 0u;           // sets used from dfg_pool (one per copy, at most kDfgMaxCopies)
+  VkImageView dfg_copied_from = VK_NULL_HANDLE;
+  bool dfg_cleared = false;
+  bool dfg_failed = false;
 #endif
   VkPipeline normal_pipeline = VK_NULL_HANDLE;
   VkPipeline cache_clear_pipeline = VK_NULL_HANDLE;
@@ -403,6 +470,28 @@ struct SssrRuntime::Impl {
     VkImageView gi_view = VK_NULL_HANDLE;
     VkExtent2D gi_extent = {0u, 0u};
     bool gi_timed = false;  // timestamps 6-7 were written with this recording
+    // RT glass (Dec 8 2026; RtPocGlass): the glass pass's image (set 1 binding 24, rgba16f, the pass's size), made the
+    // first time glass runs in this slot.
+    VkImage glass_image = VK_NULL_HANDLE;
+    VkDeviceMemory glass_memory = VK_NULL_HANDLE;
+    VkImageView glass_view = VK_NULL_HANDLE;
+    // The glass history (Dec 9 2026 evening): each glass pixel's motion (binding 27, rg16f), made with the glass image.
+    VkImage glass_motion_image = VK_NULL_HANDLE;
+    VkDeviceMemory glass_motion_memory = VK_NULL_HANDLE;
+    VkImageView glass_motion_view = VK_NULL_HANDLE;
+    VkImageView glass_history_written[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};  // what bindings 28 / 29 hold
+    VkImageView in_shader_depth_written = VK_NULL_HANDLE;  // in-shader glass (Dec 12 2026): what binding 30 holds
+    VkImageView glass_identity_written = VK_NULL_HANDLE;   // the glass match check (Dec 12 2026): what binding 31 holds
+    bool glass_failed = false;
+    // RT glass fog (Dec 9 2026): what binding 25 of the trace set holds (rt::GlassFogForFrame), and whether this
+    // frame's glass pass may read it (written for this frame, not destroyed since).
+    VkImageView glass_fog_view = VK_NULL_HANDLE;
+    VkSampler glass_fog_sampler = VK_NULL_HANDLE;
+    VkImageLayout glass_fog_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    std::uint64_t glass_fog_generation = 0u;
+    bool glass_fog_ready = false;
+    VkImageView glass_dfg_written = VK_NULL_HANDLE;  // RT glass DFG (Dec 9 2026): what binding 26 holds
+    VkDescriptorSet glass_dfg_set = VK_NULL_HANDLE;  // ... in this trace set
   };
   std::array<Slot, kRingSize> slots = {};
   struct RetiredSlot {
@@ -423,1395 +512,9 @@ struct SssrRuntime::Impl {
 #endif
 
   template <typename Procedure>
-  bool LoadDeviceProcedure(Procedure* procedure, const char* name) {
-    *procedure = reinterpret_cast<Procedure>(get_device_proc_addr(device, name));
-    return *procedure != nullptr;
-  }
-
-  bool LoadProcedures() {
-    procedures.get_physical_device_format_properties =
-        reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
-            get_instance_proc_addr(instance, "vkGetPhysicalDeviceFormatProperties"));
-    return procedures.get_physical_device_format_properties != nullptr
-           && LoadDeviceProcedure(&procedures.create_shader_module, "vkCreateShaderModule")
-           && LoadDeviceProcedure(&procedures.destroy_shader_module, "vkDestroyShaderModule")
-           && LoadDeviceProcedure(&procedures.create_compute_pipelines, "vkCreateComputePipelines")
-           && LoadDeviceProcedure(&procedures.destroy_pipeline, "vkDestroyPipeline")
-           && LoadDeviceProcedure(
-               &procedures.create_descriptor_set_layout, "vkCreateDescriptorSetLayout")
-           && LoadDeviceProcedure(
-               &procedures.destroy_descriptor_set_layout, "vkDestroyDescriptorSetLayout")
-           && LoadDeviceProcedure(&procedures.create_pipeline_layout, "vkCreatePipelineLayout")
-           && LoadDeviceProcedure(&procedures.destroy_pipeline_layout, "vkDestroyPipelineLayout")
-           && LoadDeviceProcedure(&procedures.create_descriptor_pool, "vkCreateDescriptorPool")
-           && LoadDeviceProcedure(&procedures.destroy_descriptor_pool, "vkDestroyDescriptorPool")
-           && LoadDeviceProcedure(&procedures.allocate_descriptor_sets, "vkAllocateDescriptorSets")
-           && LoadDeviceProcedure(&procedures.update_descriptor_sets, "vkUpdateDescriptorSets")
-           && LoadDeviceProcedure(&procedures.create_sampler, "vkCreateSampler")
-           && LoadDeviceProcedure(&procedures.destroy_sampler, "vkDestroySampler")
-           && LoadDeviceProcedure(&procedures.create_image, "vkCreateImage")
-           && LoadDeviceProcedure(&procedures.destroy_image, "vkDestroyImage")
-           && LoadDeviceProcedure(
-               &procedures.get_image_memory_requirements, "vkGetImageMemoryRequirements")
-           && LoadDeviceProcedure(&procedures.create_image_view, "vkCreateImageView")
-           && LoadDeviceProcedure(&procedures.destroy_image_view, "vkDestroyImageView")
-           && LoadDeviceProcedure(&procedures.create_buffer, "vkCreateBuffer")
-           && LoadDeviceProcedure(&procedures.destroy_buffer, "vkDestroyBuffer")
-           && LoadDeviceProcedure(
-               &procedures.get_buffer_memory_requirements, "vkGetBufferMemoryRequirements")
-           && LoadDeviceProcedure(&procedures.allocate_memory, "vkAllocateMemory")
-           && LoadDeviceProcedure(&procedures.free_memory, "vkFreeMemory")
-           && LoadDeviceProcedure(&procedures.bind_image_memory, "vkBindImageMemory")
-           && LoadDeviceProcedure(&procedures.bind_buffer_memory, "vkBindBufferMemory")
-           && LoadDeviceProcedure(&procedures.map_memory, "vkMapMemory")
-           && LoadDeviceProcedure(&procedures.unmap_memory, "vkUnmapMemory")
-           && LoadDeviceProcedure(&procedures.cmd_bind_pipeline, "vkCmdBindPipeline")
-           && LoadDeviceProcedure(&procedures.cmd_bind_descriptor_sets, "vkCmdBindDescriptorSets")
-           && LoadDeviceProcedure(&procedures.cmd_dispatch, "vkCmdDispatch")
-           && LoadDeviceProcedure(&procedures.cmd_pipeline_barrier, "vkCmdPipelineBarrier");
-  }
-
-  // Optional GPU timing: missing procedures or no timestamp support just leave it off.
-  void LoadTimingProcedures() {
-    timing_available = false;
-    const auto get_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
-        get_instance_proc_addr(instance, "vkGetPhysicalDeviceProperties"));
-    if (get_properties == nullptr) return;
-    VkPhysicalDeviceProperties properties = {};
-    get_properties(physical_device, &properties);
-    if (properties.limits.timestampComputeAndGraphics != VK_TRUE
-        || properties.limits.timestampPeriod <= 0.f) {
-      return;
-    }
-    timestamp_period_ns = properties.limits.timestampPeriod;
-    timing_available =
-        LoadDeviceProcedure(&procedures.create_query_pool, "vkCreateQueryPool")
-        && LoadDeviceProcedure(&procedures.destroy_query_pool, "vkDestroyQueryPool")
-        && LoadDeviceProcedure(&procedures.get_query_pool_results, "vkGetQueryPoolResults")
-        && LoadDeviceProcedure(&procedures.cmd_reset_query_pool, "vkCmdResetQueryPool")
-        && LoadDeviceProcedure(&procedures.cmd_write_timestamp, "vkCmdWriteTimestamp");
-  }
-
-  std::uint32_t FindMemoryType(
-      std::uint32_t type_bits, VkMemoryPropertyFlags required) const {
-    for (std::uint32_t index = 0u; index < memory_properties.memoryTypeCount; ++index) {
-      const bool allowed = (type_bits & (UINT32_C(1) << index)) != 0u;
-      const auto flags = memory_properties.memoryTypes[index].propertyFlags;
-      if (allowed && (flags & required) == required) return index;
-    }
-    return std::numeric_limits<std::uint32_t>::max();
-  }
-
-  [[nodiscard]] bool Fail(const char* message) {
-    last_error = message;
-    return false;
-  }
-
-  // ---- Slot lifetime ---------------------------------------------------------
-  void DestroySlot(Slot* slot) const {
-    if (slot->query_pool != VK_NULL_HANDLE && procedures.destroy_query_pool != nullptr) {
-      procedures.destroy_query_pool(device, slot->query_pool, nullptr);
-    }
-    if (slot->params_mapped != nullptr) procedures.unmap_memory(device, slot->params_memory);
-    if (slot->params != VK_NULL_HANDLE) procedures.destroy_buffer(device, slot->params, nullptr);
-    if (slot->params_memory != VK_NULL_HANDLE) procedures.free_memory(device, slot->params_memory, nullptr);
-    // Destroying the pool frees every set allocated from it.
-    if (slot->pool != VK_NULL_HANDLE) procedures.destroy_descriptor_pool(device, slot->pool, nullptr);
-    if (slot->all_view != VK_NULL_HANDLE) procedures.destroy_image_view(device, slot->all_view, nullptr);
-    for (auto view : slot->level_views) {
-      if (view != VK_NULL_HANDLE) procedures.destroy_image_view(device, view, nullptr);
-    }
-    if (slot->image != VK_NULL_HANDLE) procedures.destroy_image(device, slot->image, nullptr);
-    if (slot->image_memory != VK_NULL_HANDLE) procedures.free_memory(device, slot->image_memory, nullptr);
-    if (slot->gi_view != VK_NULL_HANDLE) procedures.destroy_image_view(device, slot->gi_view, nullptr);
-    if (slot->gi_image != VK_NULL_HANDLE) procedures.destroy_image(device, slot->gi_image, nullptr);
-    if (slot->gi_memory != VK_NULL_HANDLE) procedures.free_memory(device, slot->gi_memory, nullptr);
-    *slot = {};
-  }
-
-  void ReleaseRetired(bool everything) {
-    std::erase_if(retired, [&](RetiredSlot& entry) {
-      if (!everything && record_counter - entry.retired_at < kRetireRecords) return false;
-      DestroySlot(&entry.slot);
-      return true;
-    });
-    std::erase_if(retired_normal_captures, [&](RetiredNormalCapture& entry) {
-      if (!everything && record_counter - entry.retired_at < kRetireRecords) return false;
-      DestroyNormalCapture(&entry.capture);
-      return true;
-    });
-    std::erase_if(retired_caches, [&](RetiredCache& entry) {
-      if (!everything && record_counter - entry.retired_at < kRetireRecords) return false;
-      DestroyCache(&entry.cache);
-      return true;
-    });
-    std::erase_if(retired_denoise, [&](RetiredDenoise& entry) {
-      if (!everything && record_counter - entry.retired_at < kRetireRecords) return false;
-      DestroyDenoise(&entry.denoise);
-      return true;
-    });
-  }
-
-  void DestroyCacheImage(CacheImage* image) const {
-    if (image->view != VK_NULL_HANDLE) procedures.destroy_image_view(device, image->view, nullptr);
-    if (image->image != VK_NULL_HANDLE) procedures.destroy_image(device, image->image, nullptr);
-    if (image->memory != VK_NULL_HANDLE) procedures.free_memory(device, image->memory, nullptr);
-    *image = {};
-  }
-
-  void DestroyCache(Cache* target) const {
-    for (auto& image : target->color) DestroyCacheImage(&image);
-    for (auto& image : target->position) DestroyCacheImage(&image);
-    DestroyCacheImage(&target->key);
-    *target = {};
-  }
-
-  bool CreateCacheImage(
-      std::uint32_t resolution, std::uint32_t layers, VkFormat format, CacheImage* out) {
-    const VkImageCreateInfo image_info = {
-        VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0u, VK_IMAGE_TYPE_2D, format,
-        {resolution, resolution, 1u}, 1u, layers, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
-        VK_IMAGE_USAGE_STORAGE_BIT, VK_SHARING_MODE_EXCLUSIVE, 0u, nullptr,
-        VK_IMAGE_LAYOUT_UNDEFINED};
-    if (procedures.create_image(device, &image_info, nullptr, &out->image) != VK_SUCCESS) {
-      return Fail("vkCreateImage failed for the reflection cache");
-    }
-    VkMemoryRequirements requirements = {};
-    procedures.get_image_memory_requirements(device, out->image, &requirements);
-    const auto memory_type =
-        FindMemoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (memory_type == std::numeric_limits<std::uint32_t>::max()) {
-      return Fail("no device-local memory type for the reflection cache");
-    }
-    const VkMemoryAllocateInfo allocate_info = {
-        VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, requirements.size, memory_type};
-    if (procedures.allocate_memory(device, &allocate_info, nullptr, &out->memory) != VK_SUCCESS
-        || procedures.bind_image_memory(device, out->image, out->memory, 0u) != VK_SUCCESS) {
-      return Fail("could not allocate or bind reflection cache memory");
-    }
-    const VkImageViewCreateInfo view_info = {
-        VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0u, out->image,
-        VK_IMAGE_VIEW_TYPE_2D_ARRAY, format,
-        {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
-         VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY},
-        {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, layers}};
-    if (procedures.create_image_view(device, &view_info, nullptr, &out->view) != VK_SUCCESS) {
-      return Fail("could not create a reflection cache view");
-    }
-    return true;
-  }
-
-  bool CreateCache(std::uint32_t resolution, std::uint32_t layers, Cache* out) {
-    Cache created = {};
-    created.resolution = resolution;
-    created.layers = layers;
-    bool ok = true;
-    for (std::uint32_t index = 0u; index < 2u && ok; ++index) {
-      ok = CreateCacheImage(resolution, layers, kCacheColorFormat, &created.color[index])
-           && CreateCacheImage(resolution, layers, kCachePositionFormat, &created.position[index]);
-    }
-    ok = ok && CreateCacheImage(resolution, layers, kCacheKeyFormat, &created.key);
-    if (!ok) {
-      DestroyCache(&created);
-      return false;
-    }
-    created.valid = true;
-    *out = created;
-    return true;
-  }
-
-  void DestroyDenoise(Denoise* target) const {
-    for (auto* group : {&target->guide, &target->depth, &target->radiance, &target->stats}) {
-      for (auto& image : *group) DestroyCacheImage(&image);
-    }
-    DestroyCacheImage(&target->reprojected);
-    DestroyCacheImage(&target->average);
-    *target = {};
-  }
-
-  // A sampled + storage 2D image (GENERAL layout throughout) for the denoiser.
-  bool CreateDenoiseImage(VkExtent2D extent, VkFormat format, CacheImage* out) {
-    const VkImageCreateInfo image_info = {
-        VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0u, VK_IMAGE_TYPE_2D, format,
-        {extent.width, extent.height, 1u}, 1u, 1u, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
-        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VK_SHARING_MODE_EXCLUSIVE, 0u,
-        nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
-    if (procedures.create_image(device, &image_info, nullptr, &out->image) != VK_SUCCESS) {
-      return Fail("vkCreateImage failed for the reflection denoiser");
-    }
-    VkMemoryRequirements requirements = {};
-    procedures.get_image_memory_requirements(device, out->image, &requirements);
-    const auto memory_type =
-        FindMemoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (memory_type == std::numeric_limits<std::uint32_t>::max()) {
-      return Fail("no device-local memory type for the reflection denoiser");
-    }
-    const VkMemoryAllocateInfo allocate_info = {
-        VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, requirements.size, memory_type};
-    if (procedures.allocate_memory(device, &allocate_info, nullptr, &out->memory) != VK_SUCCESS
-        || procedures.bind_image_memory(device, out->image, out->memory, 0u) != VK_SUCCESS) {
-      return Fail("could not allocate or bind reflection denoiser memory");
-    }
-    const VkImageViewCreateInfo view_info = {
-        VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0u, out->image,
-        VK_IMAGE_VIEW_TYPE_2D, format,
-        {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
-         VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY},
-        {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u}};
-    if (procedures.create_image_view(device, &view_info, nullptr, &out->view) != VK_SUCCESS) {
-      return Fail("could not create a reflection denoiser view");
-    }
-    return true;
-  }
-
-  bool CreateDenoise(VkExtent2D extent, Denoise* out) {
-    Denoise created = {};
-    created.extent = extent;
-    const VkExtent2D average_extent = {
-        std::max(1u, (extent.width + 7u) / 8u), std::max(1u, (extent.height + 7u) / 8u)};
-    bool ok = true;
-    for (std::uint32_t index = 0u; index < 2u && ok; ++index) {
-      ok = CreateDenoiseImage(extent, kDenoiseGuideFormat, &created.guide[index])
-           && CreateDenoiseImage(extent, kDenoiseDepthFormat, &created.depth[index])
-           && CreateDenoiseImage(extent, kDenoiseRadianceFormat, &created.radiance[index])
-           && CreateDenoiseImage(extent, kDenoiseStatsFormat, &created.stats[index]);
-    }
-    ok = ok && CreateDenoiseImage(extent, kDenoiseRadianceFormat, &created.reprojected)
-         && CreateDenoiseImage(average_extent, kDenoiseRadianceFormat, &created.average);
-    if (!ok) {
-      DestroyDenoise(&created);
-      return false;
-    }
-    created.valid = true;
-    *out = created;
-    return true;
-  }
-
-  void DestroyNormalCapture(NormalCapture* capture) const {
-    if (capture->pool != VK_NULL_HANDLE) procedures.destroy_descriptor_pool(device, capture->pool, nullptr);
-    if (capture->view != VK_NULL_HANDLE) procedures.destroy_image_view(device, capture->view, nullptr);
-    if (capture->image != VK_NULL_HANDLE) procedures.destroy_image(device, capture->image, nullptr);
-    if (capture->memory != VK_NULL_HANDLE) procedures.free_memory(device, capture->memory, nullptr);
-    *capture = {};
-  }
-
-  // Creates the capture image (sampled by SSGI, written here as storage) and
-  // the set 1 descriptor set the copy shader writes it through.
-  bool CreateNormalCapture(VkExtent2D extent, NormalCapture* out) {
-    NormalCapture capture = {};
-    capture.extent = extent;
-    const VkImageCreateInfo image_info = {
-        VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0u, VK_IMAGE_TYPE_2D, kNormalFormat,
-        {extent.width, extent.height, 1u}, 1u, 1u, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
-        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
-        VK_SHARING_MODE_EXCLUSIVE, 0u, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
-    if (procedures.create_image(device, &image_info, nullptr, &capture.image) != VK_SUCCESS) {
-      return Fail("vkCreateImage failed for the normal capture");
-    }
-    VkMemoryRequirements requirements = {};
-    procedures.get_image_memory_requirements(device, capture.image, &requirements);
-    const auto memory_type =
-        FindMemoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (memory_type == std::numeric_limits<std::uint32_t>::max()) {
-      DestroyNormalCapture(&capture);
-      return Fail("no device-local memory type for the normal capture");
-    }
-    const VkMemoryAllocateInfo allocate_info = {
-        VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, requirements.size, memory_type};
-    if (procedures.allocate_memory(device, &allocate_info, nullptr, &capture.memory) != VK_SUCCESS
-        || procedures.bind_image_memory(device, capture.image, capture.memory, 0u) != VK_SUCCESS) {
-      DestroyNormalCapture(&capture);
-      return Fail("could not allocate or bind normal capture memory");
-    }
-    const VkImageViewCreateInfo view_info = {
-        VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0u, capture.image,
-        VK_IMAGE_VIEW_TYPE_2D, kNormalFormat,
-        {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
-         VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY},
-        {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u}};
-    if (procedures.create_image_view(device, &view_info, nullptr, &capture.view) != VK_SUCCESS) {
-      DestroyNormalCapture(&capture);
-      return Fail("could not create the normal capture view");
-    }
-    const VkDescriptorPoolSize pool_size = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u};
-    const VkDescriptorPoolCreateInfo pool_info = {
-        VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0u, 1u, 1u, &pool_size};
-    if (procedures.create_descriptor_pool(device, &pool_info, nullptr, &capture.pool) != VK_SUCCESS) {
-      DestroyNormalCapture(&capture);
-      return Fail("vkCreateDescriptorPool failed for the normal capture");
-    }
-    const VkDescriptorSetAllocateInfo set_info = {
-        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, capture.pool, 1u, &set1_layout};
-    if (procedures.allocate_descriptor_sets(device, &set_info, &capture.set) != VK_SUCCESS) {
-      DestroyNormalCapture(&capture);
-      return Fail("vkAllocateDescriptorSets failed for the normal capture");
-    }
-    const VkDescriptorImageInfo image_descriptor = {VK_NULL_HANDLE, capture.view, VK_IMAGE_LAYOUT_GENERAL};
-    const VkWriteDescriptorSet write = {
-        VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, capture.set, 1u, 0u, 1u,
-        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &image_descriptor, nullptr, nullptr};
-    procedures.update_descriptor_sets(device, 1u, &write, 0u, nullptr);
-    capture.valid = true;
-    *out = capture;
-    return true;
-  }
-
-  static void UnpublishNormals() {
-    sssr::g_normal_view.store(0u, std::memory_order_relaxed);
-    sssr::g_normal_tick_ms.store(0u, std::memory_order_relaxed);
-  }
-
-  // pyramid = false (the RT reflection pass): no hi-Z pyramid, no reduce sets, binding 2 unwritten
-  // (the RT trace does not use it).
-  bool CreateSlot(VkExtent2D base, Slot* out, bool pyramid = true) {
-    Slot slot = {};
-    slot.base_extent = base;
-
-    // Pyramid level k holds depth level k + 1: sizes round up.
-    VkExtent2D extent = base;
-    while (pyramid && slot.level_count < kMaxLevels) {
-      extent = {std::max(1u, (extent.width + 1u) / 2u), std::max(1u, (extent.height + 1u) / 2u)};
-      slot.level_extents[slot.level_count++] = extent;
-      if (extent.width == 1u && extent.height == 1u) break;
-    }
-
-    VkMemoryRequirements requirements = {};
-    std::uint32_t memory_type = 0u;
-    VkMemoryAllocateInfo allocate_info = {};
-    if (pyramid) {
-      const VkImageCreateInfo image_info = {
-          VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0u, VK_IMAGE_TYPE_2D, kPyramidFormat,
-          {slot.level_extents[0].width, slot.level_extents[0].height, 1u},
-          slot.level_count, 1u, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
-          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
-          VK_SHARING_MODE_EXCLUSIVE, 0u, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
-      if (procedures.create_image(device, &image_info, nullptr, &slot.image) != VK_SUCCESS) {
-        return Fail("vkCreateImage failed for the hi-Z pyramid");
-      }
-      procedures.get_image_memory_requirements(device, slot.image, &requirements);
-      memory_type = FindMemoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-      if (memory_type == std::numeric_limits<std::uint32_t>::max()) {
-        DestroySlot(&slot);
-        return Fail("no device-local memory type for the hi-Z pyramid");
-      }
-      allocate_info = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, requirements.size, memory_type};
-      if (procedures.allocate_memory(device, &allocate_info, nullptr, &slot.image_memory) != VK_SUCCESS
-          || procedures.bind_image_memory(device, slot.image, slot.image_memory, 0u) != VK_SUCCESS) {
-        DestroySlot(&slot);
-        return Fail("could not allocate or bind hi-Z pyramid memory");
-      }
-
-      const VkComponentMapping identity = {
-          VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
-          VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
-      for (std::uint32_t level = 0u; level < slot.level_count; ++level) {
-        const VkImageViewCreateInfo view_info = {
-            VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0u, slot.image,
-            VK_IMAGE_VIEW_TYPE_2D, kPyramidFormat, identity,
-            {VK_IMAGE_ASPECT_COLOR_BIT, level, 1u, 0u, 1u}};
-        if (procedures.create_image_view(device, &view_info, nullptr, &slot.level_views[level])
-            != VK_SUCCESS) {
-          DestroySlot(&slot);
-          return Fail("could not create a hi-Z level view");
-        }
-      }
-      const VkImageViewCreateInfo all_info = {
-          VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0u, slot.image,
-          VK_IMAGE_VIEW_TYPE_2D, kPyramidFormat, identity,
-          {VK_IMAGE_ASPECT_COLOR_BIT, 0u, slot.level_count, 0u, 1u}};
-      if (procedures.create_image_view(device, &all_info, nullptr, &slot.all_view) != VK_SUCCESS) {
-        DestroySlot(&slot);
-        return Fail("could not create the hi-Z pyramid view");
-      }
-    }
-
-    // Parameter buffer (host visible, persistently mapped).
-    const VkBufferCreateInfo buffer_info = {
-        VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0u, kParamsSize,
-        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE, 0u, nullptr};
-    if (procedures.create_buffer(device, &buffer_info, nullptr, &slot.params) != VK_SUCCESS) {
-      DestroySlot(&slot);
-      return Fail("vkCreateBuffer failed for the SSSR parameters");
-    }
-    procedures.get_buffer_memory_requirements(device, slot.params, &requirements);
-    memory_type = FindMemoryType(
-        requirements.memoryTypeBits,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (memory_type == std::numeric_limits<std::uint32_t>::max()) {
-      DestroySlot(&slot);
-      return Fail("no host-visible memory type for the SSSR parameters");
-    }
-    allocate_info = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, requirements.size, memory_type};
-    if (procedures.allocate_memory(device, &allocate_info, nullptr, &slot.params_memory) != VK_SUCCESS
-        || procedures.bind_buffer_memory(device, slot.params, slot.params_memory, 0u) != VK_SUCCESS
-        || procedures.map_memory(device, slot.params_memory, 0u, VK_WHOLE_SIZE, 0u, &slot.params_mapped)
-               != VK_SUCCESS) {
-      DestroySlot(&slot);
-      return Fail("could not allocate or map the SSSR parameters");
-    }
-    std::memset(slot.params_mapped, 0, static_cast<std::size_t>(kParamsSize));
-
-    if (timing_available) {
-      const VkQueryPoolCreateInfo query_info = {
-          VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0u, VK_QUERY_TYPE_TIMESTAMP,
-          kTimestampCount, 0u};
-      if (procedures.create_query_pool(device, &query_info, nullptr, &slot.query_pool)
-          != VK_SUCCESS) {
-        slot.query_pool = VK_NULL_HANDLE;  // timing is optional
-      }
-    }
-
-#ifdef DETROIT_RT_POC
-    // RT GI (Dec 2): the RT slot's GI image (rgba16f, the pass's size / divisor). Not fatal: without it there
-    // is no RT GI.
-    if (!pyramid && rt_poc::GiAvailable()) {
-      const std::uint32_t divisor = rt_poc::GiDivisor();
-      slot.gi_extent = {std::max(1u, (base.width + divisor - 1u) / divisor),
-                        std::max(1u, (base.height + divisor - 1u) / divisor)};
-      const VkImageCreateInfo gi_info = {
-          VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0u, VK_IMAGE_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT,
-          {slot.gi_extent.width, slot.gi_extent.height, 1u}, 1u, 1u, VK_SAMPLE_COUNT_1_BIT,
-          VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
-          VK_SHARING_MODE_EXCLUSIVE, 0u, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
-      bool gi_ok = procedures.create_image(device, &gi_info, nullptr, &slot.gi_image) == VK_SUCCESS;
-      if (gi_ok) {
-        VkMemoryRequirements gi_requirements = {};
-        procedures.get_image_memory_requirements(device, slot.gi_image, &gi_requirements);
-        const std::uint32_t gi_type =
-            FindMemoryType(gi_requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        const VkMemoryAllocateInfo gi_allocate = {
-            VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, gi_requirements.size, gi_type};
-        gi_ok = gi_type != std::numeric_limits<std::uint32_t>::max()
-                && procedures.allocate_memory(device, &gi_allocate, nullptr, &slot.gi_memory) == VK_SUCCESS
-                && procedures.bind_image_memory(device, slot.gi_image, slot.gi_memory, 0u) == VK_SUCCESS;
-      }
-      if (gi_ok) {
-        const VkImageViewCreateInfo gi_view_info = {
-            VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0u, slot.gi_image, VK_IMAGE_VIEW_TYPE_2D,
-            VK_FORMAT_R16G16B16A16_SFLOAT,
-            {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
-             VK_COMPONENT_SWIZZLE_IDENTITY},
-            {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u}};
-        gi_ok = procedures.create_image_view(device, &gi_view_info, nullptr, &slot.gi_view) == VK_SUCCESS;
-      }
-      if (!gi_ok) {
-        if (slot.gi_view != VK_NULL_HANDLE) procedures.destroy_image_view(device, slot.gi_view, nullptr);
-        if (slot.gi_image != VK_NULL_HANDLE) procedures.destroy_image(device, slot.gi_image, nullptr);
-        if (slot.gi_memory != VK_NULL_HANDLE) procedures.free_memory(device, slot.gi_memory, nullptr);
-        slot.gi_view = VK_NULL_HANDLE;
-        slot.gi_image = VK_NULL_HANDLE;
-        slot.gi_memory = VK_NULL_HANDLE;
-        slot.gi_extent = {0u, 0u};
-      }
-    }
-#endif
-
-    // Descriptor sets: one per reduce level plus the trace set.
-    // Every set uses the full set 1 layout; only the trace set fills bindings 4-21.
-    const std::array<VkDescriptorPoolSize, 3u> pool_sizes = {{
-        // + 5 denoiser samplers (trace set)
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2u * (kMaxLevels + 1u) + 5u},
-        // + cache images, 8 denoiser images and the RT GI image (trace set)
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kMaxLevels + 1u + 5u + 8u + 1u},
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kMaxLevels + 1u},
-    }};
-    const VkDescriptorPoolCreateInfo pool_info = {
-        VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0u, kMaxLevels + 1u,
-        static_cast<std::uint32_t>(pool_sizes.size()), pool_sizes.data()};
-    if (procedures.create_descriptor_pool(device, &pool_info, nullptr, &slot.pool) != VK_SUCCESS) {
-      DestroySlot(&slot);
-      return Fail("vkCreateDescriptorPool failed");
-    }
-    std::array<VkDescriptorSetLayout, kMaxLevels + 1u> layouts = {};
-    layouts.fill(set1_layout);
-    std::array<VkDescriptorSet, kMaxLevels + 1u> sets = {};
-    const std::uint32_t set_count = slot.level_count + 1u;
-    const VkDescriptorSetAllocateInfo allocate_sets = {
-        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, slot.pool, set_count, layouts.data()};
-    if (procedures.allocate_descriptor_sets(device, &allocate_sets, sets.data()) != VK_SUCCESS) {
-      DestroySlot(&slot);
-      return Fail("vkAllocateDescriptorSets failed");
-    }
-    for (std::uint32_t level = 0u; level < slot.level_count; ++level) slot.reduce_sets[level] = sets[level];
-    slot.trace_set = sets[slot.level_count];
-
-    std::array<VkWriteDescriptorSet, 2u * kMaxLevels + 2u> writes = {};
-    std::array<VkDescriptorImageInfo, 2u * kMaxLevels + 1u> images = {};
-    VkDescriptorBufferInfo buffer_descriptor = {slot.params, 0u, sizeof(sssr::Constants)};
-    std::uint32_t write_count = 0u;
-    std::uint32_t image_count = 0u;
-    for (std::uint32_t level = 0u; level < slot.level_count; ++level) {
-      images[image_count] = {VK_NULL_HANDLE, slot.level_views[level], VK_IMAGE_LAYOUT_GENERAL};
-      writes[write_count++] = {
-          VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, slot.reduce_sets[level], 1u, 0u,
-          1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &images[image_count], nullptr, nullptr};
-      ++image_count;
-      if (level > 0u) {
-        images[image_count] = {sampler, slot.level_views[level - 1u], VK_IMAGE_LAYOUT_GENERAL};
-        writes[write_count++] = {
-            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, slot.reduce_sets[level], 0u, 0u,
-            1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &images[image_count], nullptr, nullptr};
-        ++image_count;
-      }
-    }
-    if (pyramid) {
-      images[image_count] = {sampler, slot.all_view, VK_IMAGE_LAYOUT_GENERAL};
-      writes[write_count++] = {
-          VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, slot.trace_set, 2u, 0u,
-          1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &images[image_count], nullptr, nullptr};
-      ++image_count;
-    }
-    writes[write_count++] = {
-        VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, slot.trace_set, 3u, 0u,
-        1u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &buffer_descriptor, nullptr};
-    if (slot.gi_view != VK_NULL_HANDLE) {
-      images[image_count] = {VK_NULL_HANDLE, slot.gi_view, VK_IMAGE_LAYOUT_GENERAL};
-      writes[write_count++] = {
-          VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, slot.trace_set, 22u, 0u,
-          1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &images[image_count], nullptr, nullptr};
-      ++image_count;
-    }
-    procedures.update_descriptor_sets(device, write_count, writes.data(), 0u, nullptr);
-
-    slot.valid = true;
-    *out = slot;
-    return true;
-  }
-
-  // ---- Objects tied to the game's pipeline layout ------------------------------
-  // spec_value >= 0 sets specialization constant 0 (int). layout: VK_NULL_HANDLE = pipeline_layout.
-  bool CreatePipeline(
-      std::span<const std::uint32_t> spirv, VkPipeline* pipeline, std::int32_t spec_value = -1,
-      VkPipelineLayout layout = VK_NULL_HANDLE) {
-    const VkShaderModuleCreateInfo module_info = {
-        VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0u, spirv.size_bytes(), spirv.data()};
-    VkShaderModule module = VK_NULL_HANDLE;
-    if (procedures.create_shader_module(device, &module_info, nullptr, &module) != VK_SUCCESS) {
-      return Fail("vkCreateShaderModule failed");
-    }
-    const VkSpecializationMapEntry spec_entry = {0u, 0u, sizeof(std::int32_t)};
-    const VkSpecializationInfo spec_info = {1u, &spec_entry, sizeof(spec_value), &spec_value};
-    const VkPipelineShaderStageCreateInfo stage = {
-        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0u,
-        VK_SHADER_STAGE_COMPUTE_BIT, module, "main", spec_value >= 0 ? &spec_info : nullptr};
-    const VkComputePipelineCreateInfo pipeline_info = {
-        VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0u, stage,
-        layout != VK_NULL_HANDLE ? layout : pipeline_layout, VK_NULL_HANDLE, 0};
-    const VkResult result = procedures.create_compute_pipelines(
-        device, pipeline_disk_cache::Get(device, get_device_proc_addr), 1u, &pipeline_info, nullptr, pipeline);
-    procedures.destroy_shader_module(device, module, nullptr);
-    if (result == VK_SUCCESS) pipeline_disk_cache::NoteCreated(spirv.data(), spirv.size_bytes());
-    return result == VK_SUCCESS ? true : Fail("vkCreateComputePipelines failed");
-  }
-
-  void DestroyPipelineObjects() {
-    // The denoiser objects first: their layout may be pipeline_layout itself.
-    for (auto& pipeline : denoise_pipelines) {
-      if (pipeline != VK_NULL_HANDLE) procedures.destroy_pipeline(device, pipeline, nullptr);
-      pipeline = VK_NULL_HANDLE;
-    }
-    if (denoise_layout_owned && denoise_layout != VK_NULL_HANDLE) {
-      procedures.destroy_pipeline_layout(device, denoise_layout, nullptr);
-    }
-    denoise_layout = VK_NULL_HANDLE;
-    denoise_layout_owned = false;
-    denoise_key_set0 = VK_NULL_HANDLE;
-    denoise_key_push_count = 0u;
-    denoise_pipelines_failed = false;
-    for (auto* pipeline : {&first_pipeline, &reduce_pipeline, &trace_pipeline, &normal_pipeline,
-                           &cache_clear_pipeline, &cache_fill_pipeline,
-                           &cache_reproject_pipelines[0],
-                           &cache_reproject_pipelines[1], &cache_reproject_pipelines[2],
-                           &cache_reproject_pipelines[3], &cache_splat_pipelines[0], &cache_splat_pipelines[1],
-                           &cache_splat_pipelines[2]}) {
-      if (*pipeline != VK_NULL_HANDLE) procedures.destroy_pipeline(device, *pipeline, nullptr);
-      *pipeline = VK_NULL_HANDLE;
-    }
-#ifdef DETROIT_RT_POC
-    // The current RT pass pipelines (their layouts belong to rt_poc). Ones replaced earlier were kept
-    // for frames in flight and are not tracked.
-    for (auto* list : {&rt_trace_pipelines, &rt_aim_pipelines, &rt_leaf_pipelines, &rt_leaf_aim_pipelines}) {
-      for (auto& pipeline : *list) {
-        if (pipeline != VK_NULL_HANDLE) procedures.destroy_pipeline(device, pipeline, nullptr);
-        pipeline = VK_NULL_HANDLE;
-      }
-    }
-    rt_trace_layouts = {};
-    rt_aim_layouts = {};
-    rt_leaf_layouts = {};
-    rt_leaf_aim_layouts = {};
-    if (rt_memory_pipeline != VK_NULL_HANDLE) procedures.destroy_pipeline(device, rt_memory_pipeline, nullptr);
-    rt_memory_pipeline = VK_NULL_HANDLE;
-    rt_memory_layout = VK_NULL_HANDLE;
-    if (rt_resolve_pipeline != VK_NULL_HANDLE) procedures.destroy_pipeline(device, rt_resolve_pipeline, nullptr);
-    rt_resolve_pipeline = VK_NULL_HANDLE;
-    rt_resolve_layout = VK_NULL_HANDLE;
-    if (rt_gi_pipeline != VK_NULL_HANDLE) procedures.destroy_pipeline(device, rt_gi_pipeline, nullptr);
-    rt_gi_pipeline = VK_NULL_HANDLE;
-    rt_gi_layout = VK_NULL_HANDLE;
-#endif
-    if (pipeline_layout != VK_NULL_HANDLE) {
-      procedures.destroy_pipeline_layout(device, pipeline_layout, nullptr);
-      pipeline_layout = VK_NULL_HANDLE;
-    }
-    if (set1_layout != VK_NULL_HANDLE) {
-      procedures.destroy_descriptor_set_layout(device, set1_layout, nullptr);
-      set1_layout = VK_NULL_HANDLE;
-    }
-
-    key_set0_layout = VK_NULL_HANDLE;
-    key_push_range_count = 0u;
-  }
-
-  static bool SamePushRanges(
-      const std::array<VkPushConstantRange, 4u>& a, std::uint32_t a_count,
-      const std::array<VkPushConstantRange, 4u>& b, std::uint32_t b_count) {
-    if (a_count != b_count) return false;
-    for (std::uint32_t index = 0u; index < a_count; ++index) {
-      if (a[index].stageFlags != b[index].stageFlags || a[index].offset != b[index].offset
-          || a[index].size != b[index].size) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  bool EnsurePipelines(const SssrGameLayout& game) {
-    if (game.set0_layout == VK_NULL_HANDLE || game.push_constant_range_count > 4u) {
-      return Fail("the game's pipeline layout is not tracked");
-    }
-    if (pipeline_layout != VK_NULL_HANDLE) {
-      // One game layout is supported; a different one is refused (the objects
-      // may still be referenced by command buffers in flight).
-      return key_set0_layout == game.set0_layout
-                     && SamePushRanges(key_push_ranges, key_push_range_count,
-                                       game.push_constant_ranges, game.push_constant_range_count)
-                 ? true
-                 : Fail("the game's SSR pipeline layout changed");
-    }
-
-    if (sampler == VK_NULL_HANDLE) {
-      const VkSamplerCreateInfo sampler_info = {
-          VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, nullptr, 0u, VK_FILTER_NEAREST, VK_FILTER_NEAREST,
-          VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-          VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-          0.0f, VK_FALSE, 1.0f, VK_FALSE, VK_COMPARE_OP_ALWAYS, 0.0f, VK_LOD_CLAMP_NONE,
-          VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, VK_FALSE};
-      if (procedures.create_sampler(device, &sampler_info, nullptr, &sampler) != VK_SUCCESS) {
-        return Fail("vkCreateSampler failed");
-      }
-    }
-    if (linear_sampler == VK_NULL_HANDLE) {
-      // Bilinear history reads of the reflection denoiser (single-level images).
-      const VkSamplerCreateInfo sampler_info = {
-          VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, nullptr, 0u, VK_FILTER_LINEAR, VK_FILTER_LINEAR,
-          VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-          VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-          0.0f, VK_FALSE, 1.0f, VK_FALSE, VK_COMPARE_OP_ALWAYS, 0.0f, 0.0f,
-          VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, VK_FALSE};
-      if (procedures.create_sampler(device, &sampler_info, nullptr, &linear_sampler) != VK_SUCCESS) {
-        return Fail("vkCreateSampler failed for the reflection denoiser");
-      }
-    }
-
-    // 0-3: pyramid / trace / parameters; 4-8: reflection cache (this frame's
-    // colour + position, last frame's colour + position, distance keys). The
-    // cache lives in set 1 on purpose: binding a set 2 of our own on the
-    // compute bind point replaced the game's set 2, which later compute passes
-    // (skin subsurface scattering) still rely on - skin turned black or white.
-    // 9-21: reflection denoiser (see detroit_sssr_denoise.comp.vk.glsl); the
-    // trace writes 9-10 (the guide), the denoiser passes use all of them.
-#ifdef DETROIT_RT_POC
-    constexpr std::size_t kSet1Bindings = 23u;  // + 22: the RT GI image (research builds, Dec 2)
-#else
-    constexpr std::size_t kSet1Bindings = 22u;
-#endif
-    const std::array<VkDescriptorSetLayoutBinding, kSet1Bindings> bindings = {{
-        {0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {1u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {2u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {3u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {4u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {5u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {6u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {7u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {8u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {9u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {10u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {11u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {12u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {13u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {14u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {15u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {16u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {17u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {18u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {19u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {20u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {21u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-#ifdef DETROIT_RT_POC
-        {22u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-#endif
-    }};
-    const VkDescriptorSetLayoutCreateInfo set_layout_info = {
-        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0u,
-        static_cast<std::uint32_t>(bindings.size()), bindings.data()};
-    if (procedures.create_descriptor_set_layout(device, &set_layout_info, nullptr, &set1_layout)
-        != VK_SUCCESS) {
-      return Fail("vkCreateDescriptorSetLayout failed");
-    }
-
-    // Set 0 is the game's own layout handle (identically defined = compatible);
-    // the push constant ranges mirror the game's so push constants stay valid.
-    const std::array<VkDescriptorSetLayout, 2u> set_layouts = {game.set0_layout, set1_layout};
-    const VkPipelineLayoutCreateInfo layout_info = {
-        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0u,
-        static_cast<std::uint32_t>(set_layouts.size()), set_layouts.data(),
-        game.push_constant_range_count,
-        game.push_constant_range_count != 0u ? game.push_constant_ranges.data() : nullptr};
-    if (procedures.create_pipeline_layout(device, &layout_info, nullptr, &pipeline_layout) != VK_SUCCESS) {
-      DestroyPipelineObjects();
-      return Fail("vkCreatePipelineLayout failed");
-    }
-    if (!CreatePipeline(kDepthFirstSpirv, &first_pipeline)
-        || !CreatePipeline(kDepthReduceSpirv, &reduce_pipeline)
-        || !CreatePipeline(kTraceSpirv, &trace_pipeline)
-        || !CreatePipeline(kNormalCopySpirv, &normal_pipeline)
-        || !CreatePipeline(kCacheClearSpirv, &cache_clear_pipeline)
-        || !CreatePipeline(kCacheFillSpirv, &cache_fill_pipeline)
-        || !CreatePipeline(kCacheReprojectSpirv, &cache_reproject_pipelines[0], 0)
-        || !CreatePipeline(kCacheReprojectSpirv, &cache_reproject_pipelines[1], 1)
-        || !CreatePipeline(kCacheReprojectSpirv, &cache_reproject_pipelines[2], 2)
-        || !CreatePipeline(kCacheReprojectSpirv, &cache_reproject_pipelines[3], 3)
-        || !CreatePipeline(kCacheSplatSpirv, &cache_splat_pipelines[0], 0)
-        || !CreatePipeline(kCacheSplatSpirv, &cache_splat_pipelines[1], 1)
-        || !CreatePipeline(kCacheSplatSpirv, &cache_splat_pipelines[2], 2)) {
-      DestroyPipelineObjects();
-      return false;
-    }
-    key_set0_layout = game.set0_layout;
-    key_push_ranges = game.push_constant_ranges;
-    key_push_range_count = game.push_constant_range_count;
-    return true;
-  }
-
-  // Pipelines of the reflection denoiser, recorded at the game's SSR temporal
-  // dispatch. Its set 0 layout is used as is (so the game's bound set 0, including
-  // the dynamic b52 offset, stays valid); if it is the trace's layout, the trace's
-  // pipeline layout is shared. One game layout is supported; a different one later
-  // is refused (the objects may still be referenced by command buffers in flight).
-  bool EnsureDenoisePipelines(const SssrGameLayout& game) {
-    if (pipeline_layout == VK_NULL_HANDLE || set1_layout == VK_NULL_HANDLE
-        || linear_sampler == VK_NULL_HANDLE) {
-      return Fail("the SSSR passes are not set up yet");
-    }
-    if (game.set0_layout == VK_NULL_HANDLE || game.push_constant_range_count > 4u) {
-      return Fail("the game's SSR temporal pipeline layout is not tracked");
-    }
-    if (denoise_layout != VK_NULL_HANDLE) {
-      return denoise_key_set0 == game.set0_layout
-                     && SamePushRanges(denoise_key_push_ranges, denoise_key_push_count,
-                                       game.push_constant_ranges, game.push_constant_range_count)
-                 ? true
-                 : Fail("the game's SSR temporal pipeline layout changed");
-    }
-    if (denoise_pipelines_failed) return Fail(denoise_pipelines_error);
-    VkPipelineLayout layout = VK_NULL_HANDLE;
-    bool owned = false;
-    if (game.set0_layout == key_set0_layout
-        && SamePushRanges(key_push_ranges, key_push_range_count,
-                          game.push_constant_ranges, game.push_constant_range_count)) {
-      layout = pipeline_layout;
-    } else {
-      const std::array<VkDescriptorSetLayout, 2u> set_layouts = {game.set0_layout, set1_layout};
-      const VkPipelineLayoutCreateInfo layout_info = {
-          VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0u,
-          static_cast<std::uint32_t>(set_layouts.size()), set_layouts.data(),
-          game.push_constant_range_count,
-          game.push_constant_range_count != 0u ? game.push_constant_ranges.data() : nullptr};
-      if (procedures.create_pipeline_layout(device, &layout_info, nullptr, &layout) != VK_SUCCESS) {
-        denoise_pipelines_failed = true;
-        denoise_pipelines_error = "vkCreatePipelineLayout failed for the reflection denoiser";
-        return Fail(denoise_pipelines_error);
-      }
-      owned = true;
-    }
-    std::array<VkPipeline, 3u> created = {};
-    for (std::int32_t pass = 0; pass < 3; ++pass) {
-      if (!CreatePipeline(kDenoiseSpirv, &created[static_cast<std::size_t>(pass)], pass, layout)) {
-        for (auto pipeline : created) {
-          if (pipeline != VK_NULL_HANDLE) procedures.destroy_pipeline(device, pipeline, nullptr);
-        }
-        if (owned) procedures.destroy_pipeline_layout(device, layout, nullptr);
-        denoise_pipelines_failed = true;
-        denoise_pipelines_error = "the reflection denoiser pipelines could not be created";
-        return Fail(denoise_pipelines_error);
-      }
-    }
-    denoise_pipelines = created;
-    denoise_layout = layout;
-    denoise_layout_owned = owned;
-    denoise_key_set0 = game.set0_layout;
-    denoise_key_push_ranges = game.push_constant_ranges;
-    denoise_key_push_count = game.push_constant_range_count;
-    return true;
-  }
-
-  // ---- Shared by the SSSR record and the RT reflection pass -------------------------
-  // The game's SSR normal target, captured for the SSGI passes later in the frame. Failure here
-  // only skips the capture (SSGI then keeps its depth-rebuilt normals). True = capture this record.
-  bool PrepareNormalCapture(std::uint32_t normal_width, std::uint32_t normal_height) {
-    const VkExtent2D normal_extent = {normal_width, normal_height};
-    const bool blocked = normal_capture_failed
-                         && normal_capture_failed_extent.width == normal_extent.width
-                         && normal_capture_failed_extent.height == normal_extent.height;
-    if (normal_width == 0u || normal_height == 0u || blocked) return false;
-    if (!normal_capture.valid || normal_capture.extent.width != normal_extent.width
-        || normal_capture.extent.height != normal_extent.height) {
-      if (normal_capture.valid) {
-        // SSGI may still read the old one in frames in flight: retire it.
-        retired_normal_captures.push_back({normal_capture, record_counter});
-        normal_capture = {};
-        UnpublishNormals();
-      }
-      if (!CreateNormalCapture(normal_extent, &normal_capture)) {
-        normal_capture_failed = true;  // last_error keeps the reason
-        normal_capture_failed_extent = normal_extent;
-      } else {
-        normal_capture_failed = false;
-      }
-    }
-    return normal_capture.valid;
-  }
-
-  void RecordNormalCapture(VkCommandBuffer command_buffer, std::uint32_t normal_width, std::uint32_t normal_height) {
-    const auto& proc = procedures;
-    // Discard the old contents; wait for last frame's SSGI reads (compute).
-    const VkImageMemoryBarrier normal_acquire = {
-        VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_READ_BIT,
-        VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, normal_capture.image,
-        {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u}};
-    proc.cmd_pipeline_barrier(
-        command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-        0u, 0u, nullptr, 0u, nullptr, 1u, &normal_acquire);
-    // Reads the game's normal target through the game's still-bound set 0.
-    proc.cmd_bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, normal_pipeline);
-    proc.cmd_bind_descriptor_sets(
-        command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 1u, 1u,
-        &normal_capture.set, 0u, nullptr);
-    proc.cmd_dispatch(
-        command_buffer, (normal_width + kGroupSize - 1u) / kGroupSize,
-        (normal_height + kGroupSize - 1u) / kGroupSize, 1u);
-    // Visibility for the SSGI reads comes from the compute write -> read memory barrier the
-    // caller records next (it covers every compute write).
-    sssr::g_normal_width.store(normal_width, std::memory_order_relaxed);
-    sssr::g_normal_height.store(normal_height, std::memory_order_relaxed);
-    sssr::g_normal_view.store(
-        reinterpret_cast<std::uint64_t>(normal_capture.view), std::memory_order_relaxed);
-    sssr::g_normal_tick_ms.store(
-        static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                       std::chrono::steady_clock::now().time_since_epoch())
-                                       .count()),
-        std::memory_order_release);
-  }
-
-  // Reflection denoiser images: full size while the denoiser runs, else the 1x1 stand-in (also
-  // after a failed creation at this size, until the size changes). False = not even the stand-in.
-  bool PrepareDenoise(VkExtent2D base, bool wanted) {
-    const bool blocked = denoise_failed && denoise_failed_extent.width == base.width
-                         && denoise_failed_extent.height == base.height;
-    const VkExtent2D extent = wanted && !blocked ? base : VkExtent2D{1u, 1u};
-    if (!denoise.valid || denoise.extent.width != extent.width || denoise.extent.height != extent.height) {
-      if (denoise.valid) {
-        // Frames in flight may still use the old images: retire, don't destroy.
-        retired_denoise.push_back({denoise, record_counter});
-        denoise = {};
-      }
-      denoise_history_valid = false;
-      if (!CreateDenoise(extent, &denoise)) {
-        if (extent.width == 1u && extent.height == 1u) return false;  // last_error keeps the reason
-        denoise_failed = true;
-        denoise_failed_extent = extent;
-        if (!CreateDenoise({1u, 1u}, &denoise)) return false;
-      } else if (extent.width != 1u || extent.height != 1u) {
-        denoise_failed = false;
-      }
-    }
-    return true;
-  }
-
-  // This frame's denoiser images into the slot's set (bindings 9-21; see the Denoise comment for
-  // which parity each binding gets). The slot is not in flight any more (ring of kRingSize
-  // records), and its set is not bound yet in this command buffer.
-  void WriteDenoiseViews(Slot& slot) {
-    const auto& dn = denoise;
-    const std::uint32_t p = dn.parity;
-    const std::uint32_t q = 1u - p;
-    const std::array<VkImageView, 13u> views = {
-        dn.guide[p].view,    dn.depth[p].view,    dn.guide[q].view,  dn.depth[q].view,
-        dn.radiance[q].view, dn.stats[q].view,    dn.reprojected.view, dn.average.view,
-        dn.average.view,     dn.stats[p].view,    dn.radiance[q].view, dn.stats[q].view,
-        dn.radiance[p].view};
-    if (views == slot.denoise_views) return;
-    constexpr VkDescriptorType kStorage = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    constexpr VkDescriptorType kSampled = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    // Float history is read bilinearly; the integer stats image with the nearest sampler.
-    const std::array<VkDescriptorType, 13u> types = {
-        kStorage, kStorage, kSampled, kSampled, kSampled, kSampled, kStorage,
-        kStorage, kSampled, kStorage, kStorage, kStorage, kStorage};
-    const std::array<VkSampler, 13u> samplers = {
-        VK_NULL_HANDLE, VK_NULL_HANDLE, linear_sampler, linear_sampler,
-        linear_sampler, sampler, VK_NULL_HANDLE, VK_NULL_HANDLE,
-        linear_sampler, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
-    std::array<VkDescriptorImageInfo, 13u> images = {};
-    std::array<VkWriteDescriptorSet, 13u> writes = {};
-    for (std::uint32_t index = 0u; index < 13u; ++index) {
-      images[index] = {samplers[index], views[index], VK_IMAGE_LAYOUT_GENERAL};
-      writes[index] = {
-          VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, slot.trace_set, 9u + index, 0u, 1u,
-          types[index], &images[index], nullptr, nullptr};
-    }
-    procedures.update_descriptor_sets(device, 13u, writes.data(), 0u, nullptr);
-    slot.denoise_views = views;
-  }
-
-  // First use of the denoiser images: to GENERAL.
-  void InitDenoiseLayouts(VkCommandBuffer command_buffer) {
-    if (denoise.initialized) return;
-    const auto& dn = denoise;
-    const std::array<VkImage, 10u> denoise_images = {
-        dn.guide[0].image, dn.guide[1].image, dn.depth[0].image, dn.depth[1].image,
-        dn.radiance[0].image, dn.radiance[1].image, dn.stats[0].image, dn.stats[1].image,
-        dn.reprojected.image, dn.average.image};
-    std::array<VkImageMemoryBarrier, 10u> init = {};
-    for (std::size_t index = 0u; index < init.size(); ++index) {
-      init[index] = {
-          VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0u,
-          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-          VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, denoise_images[index],
-          {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u}};
-    }
-    procedures.cmd_pipeline_barrier(
-        command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-        0u, 0u, nullptr, 0u, nullptr, static_cast<std::uint32_t>(init.size()), init.data());
-    denoise.initialized = true;
-  }
-
-#ifdef DETROIT_RT_POC
-  // ---- The RT reflection pass (RtPoc=4) ----------------------------------------------
-  // rt_mode 1: ray traced everywhere, in place of the game's SSR ray march. rt_mode 2: split view,
-  // after SSSR's or the game's trace in this command buffer (pixels left of the split are kept).
-  // Only RT parts run: no reflection cache, no hi-Z pyramid, no SSSR trace, none of SSSR's
-  // settings. Shared plumbing: set 1's layout, the normal capture for SSGI (mode 1) and the
-  // denoiser (mode 1, with the RT pass's own denoise setting; in split view the left side's
-  // denoiser, if any, covers the whole image). Called under the mutex. False = nothing recorded
-  // but a timestamp (no binding changed): the caller falls back.
-  bool RecordRt(VkCommandBuffer command_buffer, const SssrGameLayout& game_layout, const SssrRecordInfo& info) {
-    namespace rt = renodx::games::detroitbecomehuman::dlss::rt_poc;
-    const auto& proc = procedures;
-    const bool full = info.rt_mode == 1u;
-    // rt_mode 3 (Dec 4 2026, the author: "all features need to run independent of each other"): the support pass. The
-    // reflections show the game's own (or SSSR's), RT GI / RTAO / RT shadows are on: the scene update, RT GI and the
-    // colour memory run, the reflection trace does not, and the reflection outputs and denoiser are left alone.
-    const bool support = info.rt_mode == 3u;
-    if (rt_trace_failed) return Fail("the RT reflection pass's pipeline could not be created");
-    if (!EnsurePipelines(game_layout)) return false;
-    ReleaseRetired(false);
-
-    // The trace's layout (rt_poc's: game set 0, our set 1, the scene's set 2) and pipeline.
-    rt::ReflectionTraceInfo rt_info;
-    rt_info.set0_layout = game_layout.set0_layout;
-    rt_info.set1_layout = set1_layout;
-    rt_info.push_ranges = game_layout.push_constant_ranges.data();
-    rt_info.push_range_count = game_layout.push_constant_range_count;
-    rt_info.width = info.width;
-    rt_info.height = info.height;
-    const VkPipelineLayout rt_layout = rt::ReflectionPipelineLayout(rt_info);
-    if (rt_layout == VK_NULL_HANDLE) return Fail("the RT reflection pass's layout is not available");
-    const std::size_t variant = full ? 1u : 0u;
-    const std::int32_t split = full ? 0 : std::clamp(rt::ReflectionSplitPercent(), 0, 100);
-    auto& pipeline = rt_trace_pipelines[variant];
-    if (!support && (pipeline == VK_NULL_HANDLE || rt_trace_layouts[variant] != rt_layout)) {
-      pipeline = VK_NULL_HANDLE;  // an old one may be in flight: kept
-      if (!CreatePipeline(kRtReflectSpirv, &pipeline, split, rt_layout)) {
-        rt_trace_failed = true;
-        pipeline = VK_NULL_HANDLE;
-        return false;  // last_error says why
-      }
-      rt_trace_layouts[variant] = rt_layout;
-    }
-    // The colour memory: the reflections' option ("Colour Memory"), and always with RT GI on (Dec 4 2026: its rays take
-    // colours from it, so RT GI does not depend on a reflections option).
-    const bool memory_wanted = (rt::ReflectionMemoryEnabled() && !support) || rt::GiEnabled();
-    // The colour memory fill. Not fatal: without it the pass runs and the memory stays as it is.
-    if (memory_wanted && !rt_memory_failed
-        && (rt_memory_pipeline == VK_NULL_HANDLE || rt_memory_layout != rt_layout)) {
-      rt_memory_pipeline = VK_NULL_HANDLE;  // an old one may be in flight: kept
-      if (CreatePipeline(kRtMemoryFillSpirv, &rt_memory_pipeline, -1, rt_layout)) {
-        rt_memory_layout = rt_layout;
-      } else {
-        rt_memory_failed = true;
-        rt_memory_pipeline = VK_NULL_HANDLE;
-      }
-    }
-    // Its resolve (averaging). Not fatal either: without it the fill blends each sample directly.
-    if (memory_wanted && rt::ReflectionMemoryAverage() && !rt_resolve_failed
-        && (rt_resolve_pipeline == VK_NULL_HANDLE || rt_resolve_layout != rt_layout)) {
-      rt_resolve_pipeline = VK_NULL_HANDLE;  // an old one may be in flight: kept
-      if (CreatePipeline(kRtMemoryResolveSpirv, &rt_resolve_pipeline, -1, rt_layout)) {
-        rt_resolve_layout = rt_layout;
-      } else {
-        rt_resolve_failed = true;
-        rt_resolve_pipeline = VK_NULL_HANDLE;
-      }
-    }
-    // RT GI (Dec 2). Not fatal: without it there is no RT GI. Specialization constant 0: rays | divisor << 8.
-    if (rt::GiAvailable() && !rt_gi_failed && (rt_gi_pipeline == VK_NULL_HANDLE || rt_gi_layout != rt_layout)) {
-      rt_gi_pipeline = VK_NULL_HANDLE;  // an old one may be in flight: kept
-      const auto gi_spec = static_cast<std::int32_t>(rt::GiRays() | (rt::GiDivisor() << 8u));
-      if (CreatePipeline(kRtGiSpirv, &rt_gi_pipeline, gi_spec, rt_layout)) {
-        rt_gi_layout = rt_layout;
-      } else {
-        rt_gi_failed = true;
-        rt_gi_pipeline = VK_NULL_HANDLE;
-      }
-    }
-
-    const std::size_t slot_index = static_cast<std::size_t>(rt_slot_counter % kRingSize);
-    auto& slot = rt_slots[slot_index];
-    const VkExtent2D base = {info.width, info.height};
-    if (!slot.valid || slot.base_extent.width != base.width || slot.base_extent.height != base.height) {
-      if (slot.valid) {
-        // The old slot may still be read by frames in flight: retire, don't destroy.
-        retired.push_back({slot, record_counter});
-        slot = {};
-      }
-      if (!CreateSlot(base, &slot, false)) return false;
-    }
-    const bool capture_normals =
-        (full || !sssr_captured_normals) && PrepareNormalCapture(info.normal_width, info.normal_height);
-    sssr_captured_normals = false;
-    // Ray traced everywhere: the denoiser images as the RT pass's setting wants them. Split view:
-    // whatever the left side set up this frame (the guide bindings only need valid images).
-    if (full ? !PrepareDenoise(base, info.denoise) : (!denoise.valid && !PrepareDenoise(base, false))) {
-      return false;
-    }
-
-    // ---- Fallible on the CPU is done. The scene update comes first: if there is no scene yet,
-    // nothing but a timestamp has been recorded and the caller falls back. ----
-    const bool timing = slot.query_pool != VK_NULL_HANDLE;
-    if (timing && slot.timing_pending) {
-      // 0 start, 1 after the scene update, 2 after the normal capture, 3 end of the trace.
-      std::array<std::uint64_t, 4u> stamps = {};
-      if (proc.get_query_pool_results(
-              device, slot.query_pool, 0u, 4u, sizeof(stamps), stamps.data(), sizeof(std::uint64_t),
-              VK_QUERY_RESULT_64_BIT)
-              == VK_SUCCESS
-          && stamps[3u] > stamps[0u]) {
-        // The scene update and the trace, as the label has shown since the first tests.
-        rt::NoteTraceTime(static_cast<double>(stamps[3u] - stamps[0u]) * timestamp_period_ns * 1e-6);
-      }
-      if (slot.gi_timed) {
-        std::array<std::uint64_t, 2u> gi_stamps = {};
-        if (proc.get_query_pool_results(
-                device, slot.query_pool, 6u, 2u, sizeof(gi_stamps), gi_stamps.data(), sizeof(std::uint64_t),
-                VK_QUERY_RESULT_64_BIT)
-                == VK_SUCCESS
-            && gi_stamps[1u] > gi_stamps[0u]) {
-          rt::NoteGiTime(static_cast<double>(gi_stamps[1u] - gi_stamps[0u]) * timestamp_period_ns * 1e-6);
-        }
-      }
-      slot.timing_pending = false;
-      slot.denoise_timed = false;
-      slot.gi_timed = false;
-    }
-    if (timing) {
-      proc.cmd_reset_query_pool(command_buffer, slot.query_pool, 0u, kTimestampCount);
-      proc.cmd_write_timestamp(command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, slot.query_pool, 0u);
-    }
-    // This frame's camera (the RT world space): the scene's ghost scenery and the parameters below.
-    const std::uint64_t now_ms = sssr::SteadyNowMs();
-    sssr::CameraMatrices camera = {};
-    const bool camera_valid = sssr::CopyCamera(&camera, now_ms);
-    if (camera_valid) {
-      rt_info.inv_view = camera.inv_view;
-      rt_info.view = camera.view;
-    }
-    VkDescriptorSet scene_set = VK_NULL_HANDLE;
-    if (!rt::RecordReflectionScene(command_buffer, rt_info, &scene_set) || scene_set == VK_NULL_HANDLE) {
-      // This command buffer reset the slot's queries: the next record takes the next slot.
-      ++rt_slot_counter;
-      return Fail("no ray-tracing scene for this frame yet");
-    }
-
-    // Cubemap aiming: the aim variant with this frame's cubemap pass bound as set 3. Without it
-    // (aiming off, no capture this frame, any failure) the plain pipeline runs.
-    VkPipeline bound_pipeline = pipeline;
-    VkPipelineLayout bound_layout = rt_layout;
-    VkDescriptorSet aim_set = VK_NULL_HANDLE;
-    std::array<std::uint32_t, 3> aim_dynamic = {};
-    rt::ReflectionAim aim;
-    if (!support && !rt_aim_failed && rt::ReflectionAimForFrame(&aim)) {
-      const VkPipelineLayout aim_layout = rt::ReflectionAimPipelineLayout(rt_info, aim.set_layout);
-      if (aim_layout != VK_NULL_HANDLE) {
-        auto& aim_pipeline = rt_aim_pipelines[variant];
-        if (aim_pipeline == VK_NULL_HANDLE || rt_aim_layouts[variant] != aim_layout) {
-          aim_pipeline = VK_NULL_HANDLE;  // an old one may be in flight: kept
-          if (CreatePipeline(kRtReflectAimSpirv, &aim_pipeline, split, aim_layout)) {
-            rt_aim_layouts[variant] = aim_layout;
-          } else {
-            rt_aim_failed = true;
-            aim_pipeline = VK_NULL_HANDLE;
-          }
-        }
-        if (aim_pipeline != VK_NULL_HANDLE) {
-          bound_pipeline = aim_pipeline;
-          bound_layout = aim_layout;
-          aim_set = aim.set;
-          for (std::size_t i = 0u; i < 3u; ++i) aim_dynamic[i] = aim.dynamic[i];
-        }
-      }
-    }
-
-    // See-through leaves (Dec 8 2026): the same trace with the game's bindless set as set 4 (its alpha-tested objects
-    // are non-opaque in the scene; the trace samples their cut-out textures). Without the game's set yet, or on any
-    // failure, the trace above runs (it treats them as opaque).
-    VkDescriptorSet leaf_set = VK_NULL_HANDLE;
-    std::uint32_t leaf_dynamic = 0u;
-    rt::LeafBinding leaf;
-    if (!support && !rt_leaf_failed && rt::LeafSetForFrame(&leaf)) {
-      const bool aimed = aim_set != VK_NULL_HANDLE;
-      const VkPipelineLayout leaf_layout =
-          rt::ReflectionLeafPipelineLayout(rt_info, aimed ? aim.set_layout : VK_NULL_HANDLE, leaf.layout);
-      if (leaf_layout != VK_NULL_HANDLE) {
-        auto& leaf_pipeline = (aimed ? rt_leaf_aim_pipelines : rt_leaf_pipelines)[variant];
-        auto& leaf_pipeline_layout = (aimed ? rt_leaf_aim_layouts : rt_leaf_layouts)[variant];
-        if (leaf_pipeline == VK_NULL_HANDLE || leaf_pipeline_layout != leaf_layout) {
-          leaf_pipeline = VK_NULL_HANDLE;  // an old one may be in flight: kept
-          const bool made = aimed ? CreatePipeline(kRtReflectAimLeafSpirv, &leaf_pipeline, split, leaf_layout)
-                                  : CreatePipeline(kRtReflectLeafSpirv, &leaf_pipeline, split, leaf_layout);
-          if (made) {
-            leaf_pipeline_layout = leaf_layout;
-          } else {
-            rt_leaf_failed = true;
-            leaf_pipeline = VK_NULL_HANDLE;
-            rt::LogText("leaves: the see-through leaves trace could not be created; the plain trace runs");
-          }
-        }
-        if (leaf_pipeline != VK_NULL_HANDLE) {
-          bound_pipeline = leaf_pipeline;
-          bound_layout = leaf_layout;
-          leaf_set = leaf.set;
-          leaf_dynamic = leaf.dynamic_count;
-        }
-      }
-    }
-
-    // Denoiser state (ray traced everywhere only). The history must be the RT pass's own.
-    bool denoise_active = false;
-    bool denoise_history = false;
-    if (full) {
-      // A trace with the guide whose denoiser never ran leaves the history more than a frame old.
-      if (denoise_pending.valid) denoise_history_valid = false;
-      denoise_pending = {};
-      const bool denoise_reset = sssr::g_denoise_reset_request.exchange(false, std::memory_order_acq_rel);
-      denoise_active = info.denoise && denoise.extent.width == base.width && denoise.extent.height == base.height;
-      denoise_history = denoise_active && denoise_history_valid && denoise_history_rt && denoise.initialized
-                        && !denoise_reset && now_ms - denoise_last_ms <= sssr::GapLimitMs(kDenoiseMaxGapMs)
-                        && denoise_history_cache_space == camera_valid;
-    }
-
-    // Parameters: the RT pass's own settings, in sssr::Constants' layout (fields the RT shader and
-    // the denoiser read; the rest stay 0).
-    sssr::Constants constants = {};
-    constants.trace[2] = static_cast<float>(rt::ReflectionRays());
-    constants.trace[3] = static_cast<float>(rt::ReflectionWhyOverlay());  // debug view, or the why map after a load
-    constants.extra[1] = rt::ReflectionIntensity();
-    constants.extra[3] = rt::ReflectionUnflagged() ? 1.f : 0.f;
-    std::memcpy(constants.inv_view, camera.inv_view, sizeof(constants.inv_view));
-    std::memcpy(constants.view, camera.view, sizeof(constants.view));
-    constants.denoise[0] = denoise_active ? 1.f : 0.f;
-    constants.denoise[1] = denoise_history ? 1.f : 0.f;
-    constants.denoise[2] = rt::ReflectionDenoiseStability(kRtDenoiseStability);  // test file "stability=" (Dec 4 night)
-    // Bits 4-5: the reprojection rule (detroit_sssr_denoise ReprojectionRule; 0 = AMD's); bits 0-3: no debug view.
-    // Bits 7-12 / 13-18 (Dec 4 2026): rule 5's motion range in quarter pixels (detroit_sssr_denoise).
-    const std::pair<float, float> motion_range = rt::ReflectionDenoiseMotionRange();
-    constants.denoise[3] = static_cast<float>(16 * rt::ReflectionDenoiseRule()
-                                              + 128 * std::clamp(static_cast<int>(std::lround(motion_range.first * 4.f)), 0, 63)
-                                              + 8192 * std::clamp(static_cast<int>(std::lround(motion_range.second * 4.f)), 0, 63));
-    constants.denoise2[0] = camera_valid ? 1.f : 0.f;
-    constants.denoise2[1] = kDenoiseMaxSamples;
-    constants.denoise2[2] = kDenoiseRoughnessLimit;
-    constants.denoise2[3] = kRtDenoiseSharpness;
-    // Colour memory (world space: needs this frame's camera). No fill while a debug view is shown or an
-    // F7 comparison set runs (the screen holds debug colours or test variants then), nor from a frame
-    // whose camera disagreed with the game's (Dec 1 test 6: its colours would land off by that much).
-    const std::uint32_t memory_record = ++rt_memory_record;
-    const bool memory_fill = memory_wanted && camera_valid && rt_memory_pipeline != VK_NULL_HANDLE
-                             && rt::ReflectionDebugView() == 0 && rt::ReflectionMemoryFillLive()
-                             && !rt::CameraUncertain();
-    const std::uint32_t fill_pixel = kRtMemoryFillOrder[memory_record % 16u];
-    // Look-ups (Dec 4 2026): bit 0 the reflection trace (its option and test switches), bit 1 RT GI (whenever it runs;
-    // detroit_rt_common.glsli MemoryLookupsOn).
-    constants.cache[0] = camera_valid ? static_cast<float>((rt::ReflectionMemoryLookups() && !support ? 1u : 0u)
-                                                           | (rt::GiEnabled() ? 2u : 0u))
-                                      : 0.f;
-    constants.cache[1] = memory_fill ? 1.f : 0.f;
-    constants.cache[2] = kRtMemoryMaxAge;
-    constants.cache[3] = static_cast<float>(memory_record & 0xFFFFFFu);  // exact as a float
-    constants.cache2[0] = static_cast<float>(fill_pixel % 4u);
-    constants.cache2[1] = static_cast<float>(fill_pixel / 4u);
-    constants.cache2[2] = kRtMemoryMovingMaxAge;
-    // Bit 0 lookup jitter, bit 1 the mirror fix (Dec 5 2026, detroit_rt_common WithoutOurReflection).
-    constants.cache2[3] = static_cast<float>((rt::ReflectionMemoryJitter() ? 1u : 0u)
-                                             | (rt::ReflectionMirrorSubtract() ? 2u : 0u));
-    // RT pass only (detroit_rt_common.glsli RtParams.prev_centre): sharp memory lookups, look past
-    // characters the trace cannot colour.
-    constants.prev_centre[0] = rt::ReflectionMemorySharp() ? 1.f : 0.f;
-    constants.prev_centre[1] = rt::ReflectionSeeThrough() ? 1.f : 0.f;
-    constants.prev_centre[2] = rt::ReflectionOldCells() ? 1.f : 0.f;
-    constants.prev_centre[3] = rt::ReflectionObjectColours() ? 1.f : 0.f;
-    // Source check (Dec 1), fields the RT shaders did not use before: trace.x see-through hops (URTI),
-    // trace.y the time budget's range scale, extra.x the highlight cap (x the screen's average),
-    // extra.z the colour memory's flags (1 averaging with the resolve pass, 2 two sides per cell).
-    const bool memory_average = rt::ReflectionMemoryAverage() && rt_resolve_pipeline != VK_NULL_HANDLE;
-    constants.trace[0] = static_cast<float>(rt::ReflectionHoleHops());
-    constants.trace[1] = rt::ReflectionRangeScale();
-    constants.extra[0] = rt::ReflectionHighlightCap();
-    // extra.z bits 2-7: hits closer than this many cm to a ray's start are ignored (URTI v56).
-    // Bit 8: surface colours (inject in the fill, look up in the trace; detroit_rt_common.glsli kSurfaceFlag).
-    constants.extra[2] = static_cast<float>((memory_average ? 1u : 0u) | (rt::ReflectionMemorySides() ? 2u : 0u)
-                                            | (static_cast<std::uint32_t>(rt::ReflectionNearIgnoreCm()) << 2u)
-                                            | (rt::ReflectionSurfaceColours() ? 256u : 0u)
-                                            | (rt::ReflectionDistanceMap() ? 512u : 0u)  // bit 9: the map
-                                            // bit 10: on-screen hits keep their full weight up to the screen top
-                                            | (rt::ReflectionScreenTopFade() ? 0u : 1024u)
-                                            // bits 11-17: mostly-reflection pixels teach no colours (percent)
-                                            | (static_cast<std::uint32_t>(std::clamp(rt::ReflectionShinySkip(), 0, 100))
-                                               << 11u)
-                                            // bit 18 (test builds): look-ups skip the memory cells
-                                            | (rt::ReflectionMemoryCells() ? 0u : 262144u)
-                                            // bit 19: object and surface colours average this frame's samples
-                                            // (the resolve below runs; detroit_rt_common kColourAverageFlag)
-                                            | (memory_fill && memory_average && rt::ReflectionColourAverage()
-                                                   ? 524288u
-                                                   : 0u)
-                                            // bits 20-23: the mostly-reflection rule's roughness cut-off (x 0.05)
-                                            | (static_cast<std::uint32_t>(std::clamp(rt::ReflectionShinyRough(), 0, 15))
-                                               << 20u));
-    std::memcpy(slot.params_mapped, &constants, sizeof(constants));
-    WriteDenoiseViews(slot);
-    ++rt_slot_counter;
-    ++record_counter;
-
-    if (timing) {
-      proc.cmd_write_timestamp(command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, slot.query_pool, 1u);
-    }
-    InitDenoiseLayouts(command_buffer);
-    if (capture_normals) RecordNormalCapture(command_buffer, info.normal_width, info.normal_height);
-    // The game's (or SSSR's) writes to the outputs and the normal capture -> the trace.
-    const VkMemoryBarrier pass_barrier = {
-        VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
-        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
-    proc.cmd_pipeline_barrier(
-        command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-        0u, 1u, &pass_barrier, 0u, nullptr, 0u, nullptr);
-    if (timing) {
-      proc.cmd_write_timestamp(command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, slot.query_pool, 2u);
-    }
-    if (!support) {  // the reflection trace (the support pass has none)
-      proc.cmd_bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, bound_pipeline);
-      proc.cmd_bind_descriptor_sets(
-          command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, bound_layout, 1u, 1u, &slot.trace_set, 0u, nullptr);
-      proc.cmd_bind_descriptor_sets(
-          command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, bound_layout, 2u, 1u, &scene_set, 0u, nullptr);
-      if (aim_set != VK_NULL_HANDLE) {
-        proc.cmd_bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, bound_layout, 3u, 1u,
-                                      &aim_set, 3u, aim_dynamic.data());
-      }
-      if (leaf_set != VK_NULL_HANDLE) {  // see-through leaves: the game's bindless set (dynamic offsets 0)
-        const std::vector<std::uint32_t> zeros(leaf_dynamic, 0u);
-        proc.cmd_bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, bound_layout, 4u, 1u, &leaf_set,
-                                      leaf_dynamic, zeros.empty() ? nullptr : zeros.data());
-      }
-      proc.cmd_dispatch(command_buffer, info.groups_x, info.groups_y, 1u);
-    }
-    // RT GI (Dec 2): its own rays into the slot's GI image, before the memory fill (it reads the colour memory
-    // as the reflection trace did; the fill's barrier below orders the two). Sets 1-2 bound again with the plain
-    // layout (the aim variant's has a set 3). Published for the SSGI chain later in the frame (adapter_runtime).
-    if (rt::GiEnabled() && rt_gi_pipeline != VK_NULL_HANDLE && slot.gi_view != VK_NULL_HANDLE) {
-      if (timing) {
-        proc.cmd_write_timestamp(command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, slot.query_pool, 6u);
-      }
-      const VkImageMemoryBarrier gi_begin = {
-          VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0u, VK_ACCESS_SHADER_WRITE_BIT,
-          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-          slot.gi_image, {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u}};
-      proc.cmd_pipeline_barrier(
-          command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-          0u, 0u, nullptr, 0u, nullptr, 1u, &gi_begin);
-      proc.cmd_bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, rt_gi_pipeline);
-      proc.cmd_bind_descriptor_sets(
-          command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, rt_layout, 1u, 1u, &slot.trace_set, 0u, nullptr);
-      proc.cmd_bind_descriptor_sets(
-          command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, rt_layout, 2u, 1u, &scene_set, 0u, nullptr);
-      // 8 x 8 groups (detroit_rt_gi). The Dec 5 tile ray sharing (16 x 16 groups, one more per axis) was removed the same
-      // day: the author saw its tile edges, and its shared memory slowed the trace even with sharing off.
-      proc.cmd_dispatch(command_buffer, (slot.gi_extent.width + 7u) / 8u, (slot.gi_extent.height + 7u) / 8u, 1u);
-      if (timing) {
-        proc.cmd_write_timestamp(command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, slot.query_pool, 7u);
-        slot.gi_timed = true;
-      }
-      sssr::g_rt_gi_view.store(reinterpret_cast<std::uint64_t>(slot.gi_view), std::memory_order_relaxed);
-      sssr::g_rt_gi_tick_ms.store(now_ms, std::memory_order_release);
-    }
-    if (memory_fill) {
-      // After the trace read the memory: this frame's screen goes in (one pixel per 4x4 block). The
-      // sets bound above stay valid (the fill's layout is the plain trace's: sets 0-2 the same).
-      proc.cmd_pipeline_barrier(
-          command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-          0u, 1u, &pass_barrier, 0u, nullptr, 0u, nullptr);
-      proc.cmd_bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, rt_memory_pipeline);
-      const std::uint32_t fill_x = (info.width + 3u) / 4u;
-      const std::uint32_t fill_y = (info.height + 3u) / 4u;
-      proc.cmd_dispatch(command_buffer, (fill_x + kGroupSize - 1u) / kGroupSize, (fill_y + kGroupSize - 1u) / kGroupSize,
-                        1u);
-      if (memory_average) {
-        // This frame's sums into the cells (every cell; those without samples return at once).
-        proc.cmd_pipeline_barrier(
-            command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            0u, 1u, &pass_barrier, 0u, nullptr, 0u, nullptr);
-        proc.cmd_bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, rt_resolve_pipeline);
-        constexpr std::uint32_t kMemoryCellCount = 1u << 22u;  // detroit_rt_common.glsli kMemoryCells
-        proc.cmd_dispatch(command_buffer, kMemoryCellCount / 256u, 1u, 1u);
-      }
-    }
-    if (timing) {
-      proc.cmd_write_timestamp(command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, slot.query_pool, 3u);
-      slot.timing_pending = true;
-    }
-    // The denoiser runs later in this command buffer, at the game's temporal pass.
-    if (full) {
-      if (denoise_active) {
-        denoise_pending = {command_buffer, slot_index, base, camera_valid, true, true};
-      } else {
-        denoise_history_valid = false;
-      }
-    }
-    if (rt::SwitchReportOpen()) {  // test builds: the camera switch report
-      rt::NoteSwitchEvent(std::format(
-          "RT pass {} (reflection rays {}, RT GI {}, colour memory fill {}, camera {}, denoiser {})",
-          support ? "support" : (full ? "everywhere" : "split"), support ? "no" : "yes",
-          rt::GiEnabled() && rt_gi_pipeline != VK_NULL_HANDLE && slot.gi_view != VK_NULL_HANDLE ? "traced" : "no",
-          memory_fill ? "yes" : "no (camera uncertain, debug view or off)", camera_valid ? "known" : "UNKNOWN",
-          !full ? "n/a" : (denoise_active ? (denoise_history ? "history kept" : "history RESTARTED") : "off")));
-    }
-    return true;
-  }
-#endif  // DETROIT_RT_POC
-
+#include "sssr_runtime_parts/setup.inl"  // Impl: device procedures, slots, images, the shared normals
+#include "sssr_runtime_parts/glass_denoise.inl"  // Impl: RT glass history and the denoiser pipelines
+#include "sssr_runtime_parts/record.inl"  // Impl: denoiser views and the pass recording
   bool SupportsPyramidFormat() const {
     VkFormatProperties properties = {};
     procedures.get_physical_device_format_properties(physical_device, kPyramidFormat, &properties);
@@ -1932,8 +635,10 @@ bool SssrRuntime::Record(
   const std::uint32_t requested_resolution =
       sssr::CacheResolution(sssr::g_cache_quality.load(std::memory_order_relaxed));
   // Second cache layer is tabled: with 2 layers the main menu goes white (needs both a
-  // populated layer 1 and the fill pass; cause not found). Always run with 1 layer.
-  const std::uint32_t requested_layers = 1u;
+  // populated layer 1 and the fill pass; cause not found). Always run with 1 layer, but for test builds'
+  // "cachelayers=2" (Dec 12 2026, band-aid item 13: to find which pass brings the white).
+  const std::uint32_t requested_layers =
+      sssr::g_cache_layers_test.load(std::memory_order_relaxed) == 2u ? 2u : 1u;
   const std::uint32_t request_key = (requested_resolution << 2u) | requested_layers;
   if (request_key != impl.cache_request_key) {
     // New settings: try the full requested size again.
@@ -1942,8 +647,17 @@ bool SssrRuntime::Record(
     impl.cache_choice_layers = requested_layers;
     sssr::g_cache_error.store(nullptr, std::memory_order_relaxed);
   }
-  std::uint32_t cache_resolution = cache_wanted ? impl.cache_choice_resolution : 1u;
-  std::uint32_t cache_layers = cache_wanted ? impl.cache_choice_layers : 1u;
+  // Dec 10 2026 review: a camera gap over 250 ms (a shader-compile hitch, a loading screen) swapped the full cache for
+  // the 1x1 stand-in and made a new full one (54-218 MB) on the render thread when the camera came back. While the
+  // cache is switched on, the full cache is now kept through the gap; it only pauses (cache_had_data = false, so it
+  // restarts cleanly when the camera returns).
+  const bool hold_cache = !cache_wanted && sssr::g_cache_enabled.load(std::memory_order_relaxed) && !camera_valid
+                          && impl.cache.valid && impl.cache.resolution > 1u
+                          && impl.cache.resolution == impl.cache_choice_resolution
+                          && impl.cache.layers == impl.cache_choice_layers;
+  std::uint32_t cache_resolution =
+      cache_wanted ? impl.cache_choice_resolution : (hold_cache ? impl.cache.resolution : 1u);
+  std::uint32_t cache_layers = cache_wanted ? impl.cache_choice_layers : (hold_cache ? impl.cache.layers : 1u);
   if (!impl.cache.valid || impl.cache.resolution != cache_resolution
       || impl.cache.layers != cache_layers) {
     if (impl.cache.valid) {
@@ -1968,7 +682,7 @@ bool SssrRuntime::Record(
       impl.cache_choice_layers = cache_layers;
     }
   }
-  const bool run_cache = impl.cache.resolution > 1u;
+  const bool run_cache = impl.cache.resolution > 1u && !hold_cache;
   // A cache-space restart (cut in chain space, gap, teleport, anchoring change): old texels are
   // meaningless. The denoiser's history restarts at every camera cut too (screen-space history),
   // also while the world-space cache carries on (ssr_capture.hpp, WorldAnchor).
@@ -2103,7 +817,8 @@ bool SssrRuntime::Record(
   constants.cache2[2] = sssr::g_cache_sharp.load(std::memory_order_relaxed) ? 1.f : 0.f;
   constants.cache2[3] =
       (sssr::g_roughness_shortcuts.load(std::memory_order_relaxed) ? 1.f : 0.f)
-      + (sssr::g_cache_once_per_pixel.load(std::memory_order_relaxed) ? 2.f : 0.f);
+      + (sssr::g_cache_once_per_pixel.load(std::memory_order_relaxed) ? 2.f : 0.f)
+      + (sssr::g_early_exit.load(std::memory_order_relaxed) ? 4.f : 0.f);
   constants.prev_centre[0] = impl.cache_prev_centre[0];
   constants.prev_centre[1] = impl.cache_prev_centre[1];
   constants.prev_centre[2] = impl.cache_prev_centre[2];
@@ -2222,10 +937,12 @@ bool SssrRuntime::Record(
           command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, impl.cache_splat_pipelines[mode]);
       proc.cmd_dispatch(command_buffer, groups(info.width), groups(info.height), 1u);
     }
-    // Close the holes the carry-over leaves (see detroit_sssr_cache_fill).
+    // Close the holes the carry-over leaves (see detroit_sssr_cache_fill). Test builds' "cachefill=0" skips it.
     barrier();
-    proc.cmd_bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, impl.cache_fill_pipeline);
-    proc.cmd_dispatch(command_buffer, cache_groups, cache_groups, 1u);
+    if (sssr::g_cache_fill_test.load(std::memory_order_relaxed) == 0u) {
+      proc.cmd_bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, impl.cache_fill_pipeline);
+      proc.cmd_dispatch(command_buffer, cache_groups, cache_groups, 1u);
+    }
     // The trace's barrier below makes these writes visible to it.
   }
   if (timing) {

@@ -1,23 +1,21 @@
-# DGI - Detroit Graphical Improvements 1.0.2
+# DGI - Detroit Graphical Improvements 1.0.3
 
-This branch is the source of DGI 1.0.2 (branch `dgi-1.0.2`; the download is on Nexus Mods,
+This branch is the source of DGI 1.0.3 (branch `dgi-1.0.3`; the download is on Nexus Mods,
 https://www.nexusmods.com/detroitbecomehuman/mods/159, and on GitHub, https://github.com/Kyp935/detroit-graphical-improvements/releases).
 
-Changes since 1.0.1:
-- Launcher and `patch-detroit-exe.ps1`: the exe patch for resolution presets below 70% now also supports the Steam
-  version (Build 12158144), as well as the Epic version.
-- Launcher: version 1.0.2; "Make bug report" (one zip with ReShade.log, settings and recent crash dumps); a
-  suggested preset from the graphics card's video memory; a note when ray tracing and frame generation may run
-  short of video memory; an icon (`dgi.ico`, built in with `/win32icon` in `build.cmd`) and file version details.
-- Frame generation (`fg_streamline.cpp`, `fg_swapchain.*`): after a video memory shortage (or repeated errors) it
-  pauses and tries again once memory is under budget, instead of staying off for the session; video memory use in
-  its log lines.
-- Depth of field (`effects/dof_composite_0xAC7A8193.comp.slang`): foreground pixels use their own near blur as
-  coverage, so sharp background no longer shows through blurred near objects (Enhanced modes).
-- Ray tracing (experimental, `dlss/rt_poc.cpp` and `dlss/shaders/detroit_rt_*`): RT sun shadows let light through
-  glass; remembered off-screen objects no longer darken fences and hills; the sky shows again in RT reflections.
-- Also: shader pipelines prepared at start and kept in a saved cache (`pipeline_disk_cache.hpp`); film grain off
-  while frame generation makes frames.
+Changes since 1.0.2 (full list: the mod page's CHANGELOG.md):
+- Frame generation: NVIDIA multi frame generation (DLSS Frame Generation Multiplier 2x-6x, `dlss/fg_streamline_parts/mfg.inl`)
+  and optional loading of the player's own MFG Unlocker; DLSS upscaling starts NGX on the application's own GPU
+  handle, matched by device UUID (`dlss/vulkan_layer_parts/ngx_dlss.inl`).
+- Steam Build 12158144: the patches that used fixed Epic addresses (game frame number, Wider Culling, the defrag alias
+  fix, the jitter pattern, the resolution-scale check) have Steam addresses too (`dlss/exe_build.hpp`).
+- Camera cuts follow the game's own TAA reset; GI faster and lighter; contact shadows on frame-number rules; Early
+  Exit for reflections; Cubemap Occlusion steadier.
+- Ray tracing (experimental): reflection materials reworked (texture mirror, materials stored before tracing, one
+  slot per texture + sampler), full ray cone texture level, Glass Reflections (experimental, Off) reprojected through
+  the game's own camera constants (`dlss/glass_spirv.hpp`), Material Shine and Soft Sun Shadows.
+- Code layout: the big files are split into included parts (`*_parts/`), test-only tools live in `dlss/test_only/`.
+- Launcher: version 1.0.3; every in-game player option has a control; all-or-nothing installs with rollback.
 
 It is decoded-brain's RenoDX fork at commit `94a51004` (https://github.com/decoded-brain/renodx) with the DGI changes
 on top. RenoDX is by Carlos Lopez Jr. (clshortfuse) and contributors, MIT licence.

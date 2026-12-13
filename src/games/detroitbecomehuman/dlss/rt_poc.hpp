@@ -20,6 +20,7 @@
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -112,8 +113,10 @@ void SetEffectsOn(bool on);
 [[nodiscard]] bool ReflectionUnflagged();
 // The options the in-game menu ("Ray Tracing (Experimental)", addon.cpp) can change while playing.
 // Each starts as its [renodx-preset1] value (RtPocRays, RtPocIntensity, RtPocUnflagged, RtPocDenoise,
-// RtPocMemory, RtPocGhosts) and follows SetReflectionOption after that.
-enum class ReflectionOption : int { kRays = 0, kIntensity, kUnflagged, kDenoise, kMemory, kGhosts, kCount };
+// RtPocMemory, RtPocGhosts, RtPocShadowMap) and follows SetReflectionOption after that.
+enum class ReflectionOption : int {
+  kRays = 0, kIntensity, kUnflagged, kDenoise, kMemory, kGhosts, kShadowMap, kMaterials, kGlass, kLampViews, kCount
+};
 void SetReflectionOption(ReflectionOption option, float value);
 // True when the session's ray tracing was switched on by the test key RtPoc (install-test.ps1), not
 // by the menu's / launcher's "RayTracing" switch.
@@ -148,6 +151,9 @@ void RequestReflectionMemoryReset();
 // Ghost scenery (RtPocGhosts, read at startup, default 1): static objects stay in the scene for a few
 // seconds after they leave the view (rt_poc.cpp, detroit_rt_scene_ghosts.glsli).
 [[nodiscard]] bool ReflectionGhostsEnabled();
+// RtPocShadowMap (Dec 8 2026, default 1; live): the sun shadow map's draws join the RT scene for reflection rays only
+// (instance mask 0x04), placed with main camera x inverse shadow camera x their shadow-pass matrix.
+[[nodiscard]] bool ReflectionShadowMapEnabled();
 // Clears the ghost table at the next SSR pass (the RT world space restarted).
 void RequestReflectionGhostReset();
 // RtPocMemoryJitter (read at startup, default 1): memory lookups move the point by up to half a cell
@@ -159,6 +165,54 @@ void SetReflectionMemoryJitterLive(int mode);
 // fills the rest). On (true) unless dgi-refl-test.txt "topfade=0" (Dec 4 2026, the floor "smoke" test).
 [[nodiscard]] bool ReflectionScreenTopFade();
 void SetReflectionScreenTopFadeLive(bool on);
+// Lamp Views (Dec 9 2026): Off-Screen Objects also take the game's perspective off-screen cameras (lamp shadow views).
+// The RT window's "Lamp Views" (RtPocLampViews, ReflectionOption::kLampViews, live, default 0); test builds'
+// dgi-refl-test.txt "lamps=0|1" overrides it (-1 = back to the setting).
+[[nodiscard]] bool ReflectionLampViews();
+void SetReflectionLampViewsLive(int on);
+// Lamps at hits (Dec 10 2026): a test build's dgi-refl-test.txt "lamphits=0|1" overrides RtPocLampHits (-1 = the ini).
+void SetReflectionLampHitsLive(int on);
+// RT step 2b (Dec 10 2026): a test build's "brdf=0|1" overrides RtPocBrdf (-1 = the ini); view 1 / 2 shows the
+// roughness / metal read at hits as grey.
+void SetReflectionBrdfLive(int on, int view);
+// "lampgain=N" (test builds): lamp light at hits times N, to see where it lands (1 = the game's strength).
+void SetReflectionLampGainLive(float gain);
+// Test builds' "matpart=0-3" (Dec 10 2026, flicker hunt): leaves one part of the material shading out at hits: 1 the
+// texture (grey instead), 2 the sun, 3 the blend with the colour memory (materials in full); 0 = normal.
+void SetMaterialPartLive(int part);
+// Test builds' "probebox=x0,y0,x1,y1" (Dec 10 2026): the flicker probe counts only inside this box (all 0 = everywhere).
+void SetFlickerProbeBox(unsigned x0, unsigned y0, unsigned x1, unsigned y1);
+// Test builds' "screenmip=0-4" (Dec 10 2026): the lowest mip the RT trace reads the screen's colour at (0 = as before).
+void SetScreenMipLive(float mip);
+// Test builds' "sunmask=0" (Dec 10 2026): the sun ray at material hits leaves out the shadow-map objects (as before).
+void SetSunMaskOldLive(bool old);
+// Test builds' "prevset=0|1" (Dec 11 2026): the RT trace always binds the previous present's bindless set (1, default).
+void SetPrevSetLive(bool on);
+// Test builds' "matlum=0" (Dec 10 2026): material hits keep their own brightness instead of the memory's.
+void SetMatLumOffLive(bool off);
+void SetHitIblLive(int mode);
+void SetSunSoftLive(int mode);
+void SetTrustGuardLive(bool on);
+void SetPrevAltLive(bool on);  // test builds' "prevalt=0|1" (Dec 13 2026; 1 default)
+void SetMirrorDirectLive(bool on);  // test builds' "mirrordirect=0|1" (Dec 13 2026; 0 default)
+void SetMatPrimeLive(bool on);  // test builds' "matprime=0|1" (Dec 13 2026; 1 default): fresh materials stored before the trace
+void SetTexSlotsLive(bool on);  // test builds' "texslots=0|1" (Dec 13 2026; 1 default): one DGI texture slot per view + sampler
+void SetRayConeLive(bool on);   // test builds' "raycone=0|1" (Dec 13 2026; 1 default): full ray cone texture level at hits
+void SetAoThisFrameLive(bool on);  // test builds' "aoscene=0|1" (Dec 12 2026, root cause D for RT AO; default 0)
+void SetSunGameModelLive(bool on);  // test builds' "sunmodel=0|1" (Dec 12 2026, item 26: the game's sun term at material hits)
+void SetSunThisFrameLive(bool on);  // test builds' "sunscene=0|1" (Dec 12 2026, root cause D: RT sun shadows trace this frame's scene)
+void SetShineCapsLive(bool on);  // test builds' "shinecaps=0|1" (Dec 12 2026, item 36: the old highlight floor / cap)
+void SetGhostExactCameraLive(bool on);  // test builds' "ghostcam=0|1" (Dec 12 2026, root cause C)
+void SetSameSerialLive(bool on);
+void SetOwnTexLive(bool on);
+void SetTexMirrorLive(bool on);  // test builds' "texmirror=0|1" (Dec 12 2026, item 23): DGI's own texture array for remembered materials (1, default) or the old cached numbers (0)
+void SetGhostRulesLive(bool on);  // test builds' "ghostrules=0|1" (Dec 12 2026, items 27, 28, 32): the drifting-camera workarounds only for fills without the exact view (1) or always (0)
+[[nodiscard]] bool GhostWorkaroundsNeeded();  // the last fill placed its remembered objects without the exact view (or ghostrules=0)
+void SetMemLearnLive(bool on);  // test builds' "memlearn=0|1" (Dec 11 2026)
+void SetMatShareLive(int percent);
+void SetShineLive(bool on);  // the window's "Material Shine" (RtPocShine, Dec 11 2026)  // test builds' "matshare=N" (Dec 11 2026)  // test builds' "owntex=0|1" (Dec 11 2026, roadmap S2)  // test builds' "sameserial=0|1" (Dec 11 2026)  // test builds' "trustguard=0|1" (Dec 11 2026)  // -1 = the ini's RtPocSunSoft  // test builds' "sunsoft=0|1" (Dec 11 2026)  // test builds' "hitibl=0|1|2" (Dec 11 2026)
+// Test builds' "lampcheck=0|1": lamp-view copies of on-screen objects are placed too (placement proof; off by default).
+void SetReflectionLampCheckLive(bool on);
 // The RT denoiser's history reprojection (Dec 4 2026, the floor "smoke"): 0 AMD's rule (before), 1 the surface's
 // motion only (the default Dec 4 until the evening), 2 less of the hit's motion the rougher the surface, 3 AMD's with
 // the hit motion averaged over 5x5 pixels, 4 rule 3's only as far as the camera moves (NRD's slowMotionFactor: none
@@ -605,19 +659,136 @@ void SetReflectionAim(bool on);
 // the scene; the reflection trace (detroit_rt_reflect_leaf*) samples the game's own texture at each candidate hit and
 // skips the cut-out parts, as the game's shader does. Every other ray type still treats them as opaque.
 [[nodiscard]] bool LeavesWanted();
+// RtPocMaterials (Dec 8 2026, read at start, default 1; needs RtPocLeaves): reflection hits read the object's own base
+// colour texture and are lit by the sun (native RT step 2).
+[[nodiscard]] bool MaterialsWanted();
+void MaterialShadingConstants(float* out16);
 // The game's bindless set (set 1 of its draws: materials b34, textures b12) of the last scene fill, and its layout.
 struct LeafBinding {
   VkDescriptorSet set = VK_NULL_HANDLE;
   VkDescriptorSetLayout layout = VK_NULL_HANDLE;
-  std::uint32_t dynamic_count = 0u;  // dynamic descriptors in that layout (bound with offset 0)
+  std::uint32_t dynamic_count = 0u;  // dynamic descriptors in that layout
+  // Dec 8 2026 (the game's GI at hits): the game's own dynamic offsets of that set, from this frame's draws (its
+  // S_LPV_ARRAY at b58 is a dynamic uniform buffer); 0 where unknown.
+  std::array<std::uint32_t, 16> offsets = {};
+  // Dec 9 2026: set 5, the cut-out set (the set most of the frame's leaf cut-out draws use; the game's foliage draws use
+  // bindless layouts without the GI bindings). The same as set 4 when there is none.
+  VkDescriptorSet cut_set = VK_NULL_HANDLE;
+  VkDescriptorSetLayout cut_layout = VK_NULL_HANDLE;
+  std::uint32_t cut_dynamic_count = 0u;
+  std::array<std::uint32_t, 16> cut_offsets = {};
+  // Dec 10 2026: set 4 is a bindless layout WITHOUT the game's GI bindings (levels whose main draws use only those,
+  // e.g. the Hostage): the trace uses its RT_NO_GAME_GI variant; glass (which needs them) does not run.
+  bool no_gi = false;
 };
 // True when this frame's trace can use the leaf variant (a fill with the game's set and at least one leaf entry).
 [[nodiscard]] bool LeafSetForFrame(LeafBinding* leaf);
 // Sets 0-2 as ReflectionPipelineLayout(), set 3 the cubemap pass's set-0 layout (or an empty one without aiming),
-// set 4 the game's bindless set layout.
+// set 4 the game's bindless set layout, set 5 the cut-out set's layout (Dec 9 2026).
 [[nodiscard]] VkPipelineLayout ReflectionLeafPipelineLayout(const ReflectionTraceInfo& info,
                                                             VkDescriptorSetLayout cube_layout,
-                                                            VkDescriptorSetLayout game_layout);
+                                                            VkDescriptorSetLayout game_layout,
+                                                            VkDescriptorSetLayout cut_layout);
+
+// ---- RT reflections on glass (Dec 8 2026, roadmap C1; RtPocGlass, live, default 0 = Off) ----------------------------
+// Control's method (RT Gems II ch. 46): the game's own glass (see-through draws whose pixel shader gathers the game's
+// cubemaps, S_IBL_ARRAY; static, no cut-out test) gets instance mask 0x08 and a table entry with its positions. At the
+// RT reflection pass a glass pass (detroit_rt_glass) finds the nearest glass in front of each pixel's solid surface
+// with a camera ray against 0x08 only, traces one mirror ray from it (colours as the reflection rays), and writes
+// (RT colour - the game's own cubemap term) x the game's Fresnel weight (DFG LUT, F0) x _fIBLIntensity; the adapter's
+// prepare adds it onto the image where the game's glass layer shows glass (detroit_rt_glass_composite). Needs RT
+// reflections, the leaf / material set (RtPocLeaves) and this frame's cubemap pass. Nothing changes while it is off.
+// Dec 12 2026 (the author: "Glass Reflections should remain hidden in all builds except test build for now, it's too
+// buggy"): only test builds show the option and run it; every other build treats RtPocGlass as Off (the default),
+// whatever the ini says. Used by ReflectionGlassEnabled, the in-shader set-up, the glass copy and the RT window.
+// Dec 13 2026 (the author: "glass reflections should also be added to the release build labeled experimental"): shown in
+// every ray-tracing build again, labelled experimental, Off by default (after the in-shader reprojection fix).
+inline constexpr bool kGlassReflectionsAllowed = true;
+[[nodiscard]] bool ReflectionGlassEnabled();
+// RT reflections are wanted (the session's switch): the cheap set-up the glass pass needs (pipeline flags, the
+// cubemap pass's set) runs whenever this is true, so the menu can switch glass on live.
+[[nodiscard]] bool GlassPossible();
+// This frame's cubemap pass set for the glass pass (whether or not RtPocAim aims the reflection rays).
+[[nodiscard]] bool GlassAimForFrame(ReflectionAim* aim);
+// Test builds: the glass composite's debug view (dgi-refl-test.txt "glassview=": 0 off, 1 tints the pixels it changed,
+// 2 shows only the change, x4 around grey).
+void SetGlassDebugView(int view);
+// The glass history (Dec 9 2026 evening; sssr_runtime, detroit_rt_glass_temporal): on unless test builds'
+// dgi-refl-test.txt "glasshist=0" (for flicker comparisons).
+[[nodiscard]] bool ReflectionGlassHistory();
+// Dec 9 2026 evening: what each RT record did about glass (log "glass records" every 5 s).
+// Dec 12 2026 (band-aid item 42): "no bindless set this frame" split by LeafSetForFrame's reason (LastLeafSetFailure):
+// none taken on this thread yet, the set freed since, its layout not a known bindless layout, a no-GI set 4.
+enum class GlassRecordReason {
+  kRan, kSupportPass, kFailed, kNotPrepared, kNoAim, kNoLeafSet, kNoLayout,
+  kLeafNoneTaken, kLeafFreed, kLeafLayoutUnknown, kLeafNoGi, kCount
+};
+// Why the calling thread's last LeafSetForFrame failed (1 none taken, 2 freed, 3 layout unknown; 4 = it succeeded with
+// a no-GI set 4; 0 = no failure).
+[[nodiscard]] int LastLeafSetFailure();
+void NoteGlassRecord(GlassRecordReason reason);
+void SetGlassHistoryLive(bool on);
+// Test builds: dgi-refl-test.txt "glassall=1" treats every static see-through object on screen as glass (diagnosis).
+void SetGlassTestAll(bool on);
+// Moving glass rule (Dec 8 2026; test builds' "glassmove="): 0 none, 1 not on characters (default: hair stays out), 2 all.
+void SetGlassMovingRule(int rule);
+// RT glass second pass (test builds' "glassfog=", "glassconst="): the game's fog on the glass change; the glass shaders'
+// own F0 / roughness (off: the RtPocGlassF0 / RtPocGlassRoughness defaults for all).
+void SetGlassFog(bool on);
+// Test builds' "setforget=0|1" (Dec 9 2026): allocations forget the sets' slot maps (1, default) or not (0; speed A/B).
+void SetSetForget(bool on);
+// Test builds' "deferslot=0|1" (Dec 9 2026): draw records get their position slot at submit (1, default) or when recorded.
+void SetDeferSlots(bool on);
+// Bug skim (vulkan) item 8 (Dec 9 2026): binds the game's last compute pipeline of this command buffer again (recorded by
+// the RT layer's vkCmdBindPipeline hook on this thread; nothing when unknown). Called after DGI's compute passes.
+void RebindGameComputePipeline(VkCommandBuffer command_buffer);
+// RT glass fog (Dec 9 2026): the game's froxel fog volume for this frame's glass pass (the view its own fog-reading glass
+// draws use, tracked from its descriptor writes), and a generation that changes when a tracked view is destroyed.
+// False: none known (or fog off): the glass pass runs without fog.
+// Dec 9 2026: the game's DFG LUT (texture 5 of the bindless array) of this frame's glass draws, published by the fill
+// (< 100 ms old). sssr_runtime copies it into DGI's own image, which the glass pass reads (any set 4).
+[[nodiscard]] bool GlassDfgForFrame(VkImageView* view, VkSampler* sampler, VkImageLayout* layout);
+[[nodiscard]] bool GlassFogForFrame(VkImageView* view, VkSampler* sampler, VkImageLayout* layout,
+                                    std::uint64_t* generation);
+void SetGlassShaderConstants(bool on);
+// Test builds' "glasscoarse=0|1|2": coarse colours (colour memory, object / surface averages) on glass: none, capped
+// to a Fresnel weight of 0.15, in full. None is the default since Dec 10 2026 (the cells flickered while moving).
+void SetGlassCoarse(int rule);
+// Test builds' "glassvirtual=0|1" (Dec 10 2026): the glass history reprojects with the reflection's virtual point (1, default)
+// or the glass point (0, as before).
+void SetGlassVirtual(bool on);
+void SetGlassSmall(bool on);
+void SetGlassCorner(bool on);
+void SetGlassDepthCheck(bool on);
+void SetGlassJitterMode(int mode);
+// In-shader glass (Dec 12 2026; rt_poc_parts/glass_in_shader.inl): glass pipelines have patched twins (the glass pass
+// then writes the glass depth and samples where the game rasterised), and the SSR runtime's publish of the fixed change
+// and glass depth images the twins read (both GENERAL, written earlier in the frame than the game's glass draws).
+[[nodiscard]] bool GlassInShaderActive();
+void PublishGlassInShader(VkDevice device, VkImageView change, VkImageView depth, VkImageView marks);
+// The glass match check (Dec 12 2026, test builds): the glass pass's object per pixel and the marks image the game's
+// patched glass shaders write (both r32ui, GENERAL), for the composite; published whenever the glass pass ran.
+void PublishGlassViews(VkImageView identity, VkImageView marks);
+// RT device creation (vulkan_layer rt_device.inl): fragmentStoresAndAtomics was enabled (the match check's marks).
+void NoteFragmentStores(bool on);
+// Test builds with RtPocGlassCheck=1 (read at device creation): only then is fragmentStoresAndAtomics asked for.
+[[nodiscard]] bool GlassCheckRequested();
+// Dec 12 2026: the in-shader glass images' size (the glass match check's size line).
+void NoteGlassInShaderExtent(std::uint32_t width, std::uint32_t height);
+// Dec 12 2026: the game's glass target size (the glass composite's image, last frame); {0, 0} until known.
+[[nodiscard]] std::pair<std::uint32_t, std::uint32_t> GlassTargetExtent();
+// Test builds' "glassstrong=1": strong glass (F0 above the default, e.g. the Eden Club tubes) gets its ray-traced part in
+// full (default: up to plain glass's weight; flat triangle normals make curved strong glass stepped).
+void SetGlassStrong(bool on);
+// The RT pass (sssr_runtime.cpp RecordRt) after its glass dispatch: this frame's glass image (GENERAL, written by
+// compute), taken once by the next RecordGlassComposite.
+void PublishGlass(VkImageView delta_view);
+// The glass pass's frame words (338 glass pixels found, 339 with a ray-traced colour) are logged with the others.
+// Called by the adapter right after the contact pass (adapter_runtime.cpp RecordPrepare): adds this frame's glass
+// change (published by the RT pass) onto the prepared colour (rgba16f, GENERAL, compute) where the game's glass layer
+// shows glass. Binds its own compute pipeline (the layer restores the game's state). No-op while glass is off.
+void RecordGlassComposite(VkCommandBuffer command_buffer, VkImageView color_view, std::uint32_t width,
+                          std::uint32_t height);
 
 // ---- Called by the add-on (addon.cpp) -----------------------------------------------
 // Registers the ReShade events (pipelines, draws, index buffers, render passes, present).

@@ -98,6 +98,7 @@ struct Next {
   PFN_vkBindImageMemory bind_image_memory = nullptr;
   PFN_vkCreateImageView create_image_view = nullptr;
   PFN_vkDestroyImage destroy_image = nullptr;  // only to free a half-made image (Dec 5 2026 code review)
+  PFN_vkDestroyImageView destroy_image_view = nullptr;  // Dec 10 2026 review: images of an old size are freed
   PFN_vkFreeMemory free_memory = nullptr;
 };
 Next g_next;
@@ -137,6 +138,7 @@ struct OpaqueImage {
   VkImageView view = VK_NULL_HANDLE;
   std::uint32_t width = 0u;
   std::uint32_t height = 0u;
+  std::uint64_t last_used_frame = 0u;  // g_frame.number when last handed out (Dec 10 2026 review)
 };
 
 // This frame: from a non-skin G-buffer begin to the next one.
@@ -162,6 +164,7 @@ struct Frame {
   VkImage layer = VK_NULL_HANDLE;
   bool layer_copied = false;
   std::uint32_t layer_passes = 0u;  // passes into the layer so far this frame
+  bool layer_clear_copied = false;  // copied right before the game's reset pass (Dec 9 2026; see BeforeBegin)
 };
 
 // A render pass with the lit image whose end the copy follows (per command buffer, from its begin to its end).
@@ -216,6 +219,12 @@ std::uint64_t g_taken_serial = 0u;
 // The glass layer's copy (Dec 5 2026): its own images, taken by both the GI composite and the contact pass.
 std::vector<OpaqueImage> g_layer_images;
 Copy g_layer_copy;
+std::uint64_t g_layer_copy_frame = 0u;  // g_frame.number when g_layer_copy was recorded (TakeLayerShared's age check)
+std::uint64_t g_layer_shared_reads = 0u;  // TakeLayerShared reads of a copy another reader took (10-s summary)
+std::uint64_t g_layer_shared_old = 0u;    // ... refused: the copy is from before the last frame
+// Dec 12 2026 (band-aid item 4): how many frames old each copy was when GI / contact used it (0-4; [5] a copy
+// numbered after the reader's frame: frames are numbered at record time and the game records on several threads).
+std::array<std::uint64_t, 6> g_layer_age = {};
 std::uint64_t g_layer_taken_serial = 0u;
 std::uint32_t g_layer_copies = 0u;  // (10-s summary)
 std::uint32_t g_layer_taken = 0u;
@@ -224,6 +233,16 @@ bool g_first_layer_logged = false;
 // How many passes drew into the layer last frame (0 = not known: copy after each). The game draws into it 6-8 times a
 // frame (Dec 5 2026 log: ~300 copies a second), so only the passes from that count on are copied (usually one).
 std::uint32_t g_last_layer_count = 0u;
+// Dec 9 2026 (the author: "still flickers, whole screen sometimes goes white" in the GI Glass Show-Through view): the
+// "from last frame's count on" rule made no copy in frames with fewer glass passes than the last (Hostage log: 2-82
+// frames per 10 s without a copy; after 2 such frames GI had no layer at all: the whole screen white). The layer is
+// now copied once per frame right BEFORE the game's reset pass (the layer as its only target, no depth: the next
+// frame's clear, Dec 8), where it holds all of this frame's glass. The per-pass copies are kept only as a fallback
+// for a frame after one that had glass but no reset pass.
+bool g_last_frame_clear_copied = false;  // the last frame with a glass layer was copied at its reset pass
+std::uint32_t g_layer_clear_copies = 0u;    // (10-s summary)
+std::uint32_t g_layer_fallback_copies = 0u;  // per-pass copies (fallback) (10-s summary)
+std::uint32_t g_layer_frames_no_reset = 0u;  // frames with the layer but no reset pass seen (10-s summary)
 Stats g_stats;
 bool g_first_copy_logged = false;
 std::uint64_t g_last_source = 0u;    // the image the last copy came from
@@ -239,12 +258,34 @@ const ViewDesc* ViewOf(const FramebufferDesc& framebuffer, std::uint32_t attachm
   return found != g_views.end() ? &found->second : nullptr;
 }
 
-// Our copy target for a size (made on first use, kept for the session). Under g_mutex.
+// Dec 10 2026 review: an image of another size not handed out for this many frames is freed (before, every DLSS mode
+// or window size change left one more full-size RGBA16F copy in video memory for the session). Its slot stays in the
+// list (indices are kept elsewhere) and is reused by the next new size.
+constexpr std::uint64_t kUnusedImageFrames = 1000u;
+void FreeUnusedImages(std::vector<OpaqueImage>& images, std::size_t keep) {
+  if (g_next.destroy_image == nullptr || g_next.destroy_image_view == nullptr || g_next.free_memory == nullptr) return;
+  for (std::size_t i = 0u; i < images.size(); ++i) {
+    OpaqueImage& o = images[i];
+    if (i == keep || o.image == VK_NULL_HANDLE || g_frame.number < o.last_used_frame + kUnusedImageFrames) continue;
+    Log(std::format("freed our unused copy image {}x{} (image 0x{:X})", o.width, o.height, Opaque(o.image)));
+    g_next.destroy_image_view(g_device, o.view, nullptr);
+    g_next.destroy_image(g_device, o.image, nullptr);
+    g_next.free_memory(g_device, o.memory, nullptr);
+    o = {};  // width 0: never matches a size; reused below
+  }
+}
+
+// Our copy target for a size (made on first use). Under g_mutex.
 std::size_t ImageFor(std::vector<OpaqueImage>& images, std::uint32_t width, std::uint32_t height) {
   for (std::size_t i = 0u; i < images.size(); ++i) {
-    if (images[i].width == width && images[i].height == height) return i;
+    if (images[i].width == width && images[i].height == height && images[i].image != VK_NULL_HANDLE) {
+      images[i].last_used_frame = g_frame.number;
+      if (images.size() > 1u && (g_frame.number & 255u) == 0u) FreeUnusedImages(images, i);
+      return i;
+    }
   }
   OpaqueImage o;
+  o.last_used_frame = g_frame.number;
   o.width = width;
   o.height = height;
   VkImageCreateInfo image_info = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -289,6 +330,15 @@ std::size_t ImageFor(std::vector<OpaqueImage>& images, std::uint32_t width, std:
   view_info.format = VK_FORMAT_R16G16B16A16_SFLOAT;
   view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
   if (g_next.create_image_view(g_device, &view_info, nullptr, &o.view) != VK_SUCCESS) return fail();
+  for (std::size_t i = 0u; i < images.size(); ++i) {
+    if (images[i].image == VK_NULL_HANDLE) {  // a freed slot (Dec 10 2026 review)
+      images[i] = o;
+      Log(std::format("made our {} copy image {}x{} RGBA16F (image 0x{:X}, {:.1f} MB)",
+                      &images == &g_layer_images ? "glass layer" : "lit", width, height, Opaque(o.image),
+                      static_cast<double>(requirements.size) / 1048576.0));
+      return i;
+    }
+  }
   images.push_back(o);
   Log(std::format("made our {} copy image {}x{} RGBA16F (image 0x{:X}, {:.1f} MB)",
                   &images == &g_layer_images ? "glass layer" : "lit", width, height, Opaque(o.image),
@@ -308,10 +358,15 @@ void CopyInto(VkCommandBuffer command_buffer, VkImage source, VkImageSubresource
       initial == VK_IMAGE_LAYOUT_GENERAL ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
   // Everything before (colour attachment, compute and transfer writes of the skin, fog and sky passes) -> our read;
   // the last frame's reads of our image (the contact pass) -> our write.
+  // Dec 10 2026 (sync checker, first Detroit run: WRITE_AFTER_WRITE in "DGI glass copy"): the target's source access
+  // was 0, so when the copy runs again in the same frame (a later copy replaces an earlier one) this layout change raced
+  // the earlier vkCmdCopyImage's write into the same image. TRANSFER_WRITE makes that write finish first; the stage
+  // (ALL_COMMANDS) already covered the reads.
   const std::array<VkImageMemoryBarrier, 2u> before = {{
       {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
        initial, source_layout, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, source, source_range},
-      {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0u, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+      {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+       VK_IMAGE_LAYOUT_UNDEFINED,
        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, target.image,
        {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u}},
   }};
@@ -386,6 +441,7 @@ bool RecordLayerCopy(VkCommandBuffer command_buffer, VkImage source, VkImageSubr
   g_layer_copy.image = index;
   g_layer_copy.serial += 1u;
   g_layer_copy.command_buffer = Opaque(command_buffer);
+  g_layer_copy_frame = g_frame.number;
   g_frame.layer_copied = true;
   ++g_layer_copies;
   if (!g_first_layer_logged) {
@@ -422,10 +478,21 @@ void MaybeSummary() {
       s.off_live, s.no_copy_before, s.late_ends, g_last_source, Opaque(g_frame.lit), g_last_upscaler,
       g_forced_ordinal != 0u ? g_forced_ordinal : g_last_lit_count,
       g_forced_ordinal != 0u ? std::format(" (ContactBeforeGlassPass = {})", g_forced_ordinal) : ""));
-  Log(std::format("glass layer: copies {}, taken {}, none new {}", g_layer_copies, g_layer_taken, g_layer_stale));
+  Log(std::format("glass layer: copies {} (before the reset pass {}, per-pass fallback {}; frames with the layer but no "
+                  "reset pass {}), taken {}, none new {}; shared reads of a taken copy {} (refused as too old {}); "
+                  "copy age when used, frames 0 / 1 / 2 / 3 / 4 / numbered after the reader: {} / {} / {} / {} / {} / {}",
+                  g_layer_copies, g_layer_clear_copies, g_layer_fallback_copies, g_layer_frames_no_reset,
+                  g_layer_taken, g_layer_stale, g_layer_shared_reads, g_layer_shared_old, g_layer_age[0], g_layer_age[1],
+                  g_layer_age[2], g_layer_age[3], g_layer_age[4], g_layer_age[5]));
+  g_layer_age = {};
+  g_layer_clear_copies = 0u;
+  g_layer_fallback_copies = 0u;
+  g_layer_frames_no_reset = 0u;
   g_layer_copies = 0u;
   g_layer_taken = 0u;
   g_layer_stale = 0u;
+  g_layer_shared_reads = 0u;
+  g_layer_shared_old = 0u;
 }
 
 template <typename CreateInfo>
@@ -464,7 +531,10 @@ bool Wanted() {
     bool any = LitWanted() || ReadPreset("ContactShadows", 0.f) >= 0.5f || ReadPreset("SSGIEnabled", 0.f) >= 0.5f
                || ReadPreset("AOColorBounce", 0.f) >= 0.5f;
 #ifdef DETROIT_RT_POC
-    any = any || (ReadPreset("RayTracing", 0.f) >= 0.5f && ReadPreset("RtPocGi", 1.f) >= 0.5f);
+    any = any || (ReadPreset("RayTracing", 0.f) >= 0.5f && ReadPreset("RtPocGi", 0.f) >= 0.5f);
+    // RT reflections on glass (Dec 8 2026): its composite adds only where the layer shows glass. Test builds only
+    // Dec 12-13 2026; every ray-tracing build since Dec 13 (rt_poc.hpp kGlassReflectionsAllowed).
+    any = any || (ReadPreset("RayTracing", 0.f) >= 0.5f && ReadPreset("RtPocGlass", 0.f) >= 0.5f);
 #endif
     return any;
   }();
@@ -485,6 +555,7 @@ void OnDeviceCreated(VkDevice device, PFN_vkGetDeviceProcAddr get_device_proc_ad
   g_next.bind_image_memory = reinterpret_cast<PFN_vkBindImageMemory>(load("vkBindImageMemory"));
   g_next.create_image_view = reinterpret_cast<PFN_vkCreateImageView>(load("vkCreateImageView"));
   g_next.destroy_image = reinterpret_cast<PFN_vkDestroyImage>(load("vkDestroyImage"));
+  g_next.destroy_image_view = reinterpret_cast<PFN_vkDestroyImageView>(load("vkDestroyImageView"));
   g_next.free_memory = reinterpret_cast<PFN_vkFreeMemory>(load("vkFreeMemory"));
   g_device = device;
   g_memory = memory_properties;
@@ -604,7 +675,11 @@ void BeforeBegin(VkCommandBuffer command_buffer, const VkRenderPassBeginInfo* in
     const ViewDesc* lit = ViewOf(framebuffer, pass.colours[0]);
     const ViewDesc* depth = ViewOf(framebuffer, pass.depth);
     const std::uint64_t number = g_frame.number + 1u;
-    if (g_frame.open && g_frame.layer != VK_NULL_HANDLE) g_last_layer_count = g_frame.layer_passes;
+    if (g_frame.open && g_frame.layer != VK_NULL_HANDLE) {
+      g_last_layer_count = g_frame.layer_passes;
+      g_last_frame_clear_copied = g_frame.layer_clear_copied;
+      if (!g_frame.layer_clear_copied) ++g_layer_frames_no_reset;
+    }
     g_frame = {};
     g_frame.number = number;
     g_frame.open = lit != nullptr;
@@ -698,7 +773,36 @@ void BeforeBegin(VkCommandBuffer command_buffer, const VkRenderPassBeginInfo* in
   }
   // The glass layer: copied at the end of each pass from the transparency pass on that draws into it (the last one
   // wins), so the copy holds all the glass the game blends over the lit image.
-  if (g_frame.layer != VK_NULL_HANDLE && !copy_at_end) {
+  // Dec 8 2026 (the author: "fix contact shadows glass handling"; Eden Club trace, frame 12000): after the game's transparency
+  // passes (the layer + its R8 flags target, with or without the depth) comes, before the next G-buffer pass, a pass
+  // with the layer as its ONLY target and no depth: the next frame's clear. It was counted too, so the "copy from last
+  // frame's count on" rule (Dec 5) copied the cleared layer: GI, the contact pass and the RT glass composite all read
+  // an empty layer (a = 1 everywhere). Only passes with a depth target or a second colour target count now.
+  std::uint32_t used_colours = 0u;
+  for (const std::uint32_t c : pass.colours) {
+    if (c != VK_ATTACHMENT_UNUSED && c < pass.attachments.size()) ++used_colours;
+  }
+  const bool layer_sequence_pass = pass.depth != VK_ATTACHMENT_UNUSED || used_colours >= 2u;
+  // The reset pass (Dec 9 2026): copy the finished layer before it begins (outside any render pass; the layer's layout
+  // there is the pass's initialLayout for it, so no guess). Once per frame.
+  if (g_frame.layer != VK_NULL_HANDLE && !copy_at_end && !layer_sequence_pass && used_colours == 1u
+      && !g_frame.layer_clear_copied) {
+    for (const std::uint32_t c : pass.colours) {
+      if (c == VK_ATTACHMENT_UNUSED || c >= pass.attachments.size()) continue;
+      const ViewDesc* view = ViewOf(framebuffer, c);
+      const Attachment& a = pass.attachments[c];
+      if (view != nullptr && view->image == g_frame.layer && view->format == VK_FORMAT_R16G16B16A16_SFLOAT
+          && a.load == VK_ATTACHMENT_LOAD_OP_LOAD && a.initial != VK_IMAGE_LAYOUT_UNDEFINED
+          && a.initial != VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
+        if (RecordLayerCopy(command_buffer, view->image, view->range, a.initial)) {
+          g_frame.layer_clear_copied = true;
+          ++g_layer_clear_copies;
+        }
+      }
+      break;
+    }
+  }
+  if (g_frame.layer != VK_NULL_HANDLE && !copy_at_end && layer_sequence_pass && !g_last_frame_clear_copied) {
     for (const std::uint32_t c : pass.colours) {
       if (c == VK_ATTACHMENT_UNUSED || c >= pass.attachments.size()) continue;
       const ViewDesc* view = ViewOf(framebuffer, c);
@@ -759,7 +863,10 @@ void AfterEnd(VkCommandBuffer command_buffer) {
   g_pending.erase(found);
   if (pending.frame != g_frame.number || !g_frame.open) return;  // (another frame's pass)
   if (pending.layer) {
-    (void)RecordLayerCopy(command_buffer, pending.image, pending.range, pending.final_layout);
+    // (A reset-pass copy of this frame already holds all its glass: a later per-pass one would be the next frame's.)
+    if (!g_frame.layer_clear_copied && RecordLayerCopy(command_buffer, pending.image, pending.range, pending.final_layout)) {
+      ++g_layer_fallback_copies;
+    }
     return;
   }
   if (!contact::g_before_glass.load(std::memory_order_relaxed)) {
@@ -866,6 +973,46 @@ bool TakeLayer(VkCommandBuffer command_buffer, std::uint32_t width, std::uint32_
     g_layer_taken_serial = g_layer_copy.serial;
   }
   ++g_layer_taken;
+  out->image = image.image;
+  out->view = image.view;
+  out->width = image.width;
+  out->height = image.height;
+  return true;
+}
+
+bool TakeLayerShared(VkCommandBuffer command_buffer, std::uint32_t width, std::uint32_t height, FrameOpaque* out) {
+  if (!Ready() || out == nullptr || command_buffer == VK_NULL_HANDLE) return false;
+  const std::lock_guard lock(g_mutex);
+  if (g_layer_copy.serial == 0u || g_layer_copy.image >= g_layer_images.size()) return false;
+  const OpaqueImage& image = g_layer_images[g_layer_copy.image];
+  if (image.width != width || image.height != height) return false;
+  // A copy from the last few frames (the game often begins its next G-buffer pass before this frame's prepare; Dec 9
+  // 2026: a frame or two without a copy made the whole GI glass view flash white); an older one (no copy lately:
+  // menus, loading) is not used.
+  if (g_frame.number > g_layer_copy_frame + 4u) {
+    ++g_layer_shared_old;
+    return false;
+  }
+  ++g_layer_age[g_layer_copy_frame > g_frame.number
+                     ? 5u
+                     : static_cast<std::size_t>(std::min<std::uint64_t>(g_frame.number - g_layer_copy_frame, 4u))];
+  if (g_layer_copy.serial == g_layer_taken_serial) ++g_layer_shared_reads;
+  if (g_layer_copy.serial != g_layer_taken_serial) {
+    // Not taken yet: this reader moves it to GENERAL (as TakeLayer's first reader).
+    const VkImageMemoryBarrier barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                          nullptr,
+                                          VK_ACCESS_TRANSFER_WRITE_BIT,
+                                          VK_ACCESS_SHADER_READ_BIT,
+                                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                          VK_IMAGE_LAYOUT_GENERAL,
+                                          VK_QUEUE_FAMILY_IGNORED,
+                                          VK_QUEUE_FAMILY_IGNORED,
+                                          image.image,
+                                          {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u}};
+    g_next.cmd_pipeline_barrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                0u, 0u, nullptr, 0u, nullptr, 1u, &barrier);
+    g_layer_taken_serial = g_layer_copy.serial;
+  }
   out->image = image.image;
   out->view = image.view;
   out->width = image.width;

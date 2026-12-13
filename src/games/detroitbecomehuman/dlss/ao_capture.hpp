@@ -42,7 +42,9 @@
 
 #include "../../../utils/command_action.hpp"
 #include "../../../utils/data.hpp"
-#include "ao_reader_probe.hpp"  // log only, AoReaderProbe=1 (Dec 3 2026)
+#ifdef DETROIT_TEST_TOOLS  // Dec 11 2026 (rebuild Phase 6): test builds only, as its one call below
+#include "test_only/ao_reader_probe.hpp"  // log only, AoReaderProbe=1 (Dec 3 2026)
+#endif
 #include "test_tools.hpp"  // kTestLogs (Dec 7 2026, NoteTableGrowth)
 #include "embedded_bootstrap.hpp"
 #include "mapped_read.hpp"
@@ -52,13 +54,14 @@
 #ifdef DETROIT_RT_POC
 #include "rt_poc.hpp"  // RTAO probe (research builds)
 #endif
+#include "../game_shaders.hpp"  // the game's shader hashes (Dec 10 2026)
 
 namespace renodx::games::detroitbecomehuman::ao_capture {
 
 namespace xegtao = renodx::games::detroitbecomehuman::dlss::xegtao;
 
-inline constexpr std::uint32_t kHbaoShaderCrc = 0x2D2071B2u;
-inline constexpr std::uint32_t kBlurShaderCrc = 0xE9DF0773u;
+inline constexpr std::uint32_t kHbaoShaderCrc = renodx::games::detroitbecomehuman::game_shaders::kHbao;
+inline constexpr std::uint32_t kBlurShaderCrc = renodx::games::detroitbecomehuman::game_shaders::kHbaoBlur;
 // HBAO: b0 sDepthBuffer, b16 PackedDepthAndAO. Blur: b16 OutOcclusion. Both: b52 constants.
 inline constexpr std::array<std::uint32_t, 3u> kBindings = {0u, 16u, 52u};
 inline constexpr std::size_t kSlotDepth = 0u;
@@ -650,7 +653,7 @@ struct BlurCallback {
 // Skip Game AO Passes (Dec 3 2026): the AO chain's tile dilation (0x94C0FAD2 between this chain's skipped HBAO and its
 // blur, in the same command buffer) is skipped too: it only feeds the blur DGI replaces. The same shader builds the
 // TAA's tiles later in the frame (after the blur): that one always runs.
-inline constexpr std::uint32_t kTileShaderCrc = 0x94C0FAD2u;
+inline constexpr std::uint32_t kTileShaderCrc = renodx::games::detroitbecomehuman::game_shaders::kDilateTiles;
 struct TileCallback {
   using Context = renodx::utils::command_action::CommandContext<
       renodx::utils::command_action::DispatchArguments>;

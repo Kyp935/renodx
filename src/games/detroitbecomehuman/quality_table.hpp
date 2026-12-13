@@ -264,12 +264,25 @@ inline void SetStatus(std::string text) {
 // Ends when nothing is left to do. The game builds the whole table in one go (FUN_14015cd00), so
 // a search that finds any of it is the last one; only while nothing is found yet (the add-on
 // loaded before the table was built) it searches again every 3 s, for up to 2 minutes.
+// Dec 10 2026 review: on an exe where the table is never found, every search read all of the game's writable memory
+// (several GB) every 3 s, 40 times, and again after each settings change. Now the waits grow (3, 6, 12, 24, 24 ... s)
+// over the same ~2 minutes, and once a session's search window ran out, a later settings change searches only once.
+inline std::atomic<bool> g_search_gave_up{false};
+
 inline void Worker() {
+  const auto started = std::chrono::steady_clock::now();
+  const bool gave_up_before = g_search_gave_up.load(std::memory_order_acquire);
+  std::uint32_t wait_seconds = 3u;
   for (int attempt = 0; attempt < 40; ++attempt) {
     if (!AllFound()) Search();
     if (AnyFound() || !AnyOn()) break;
+    if (gave_up_before || std::chrono::steady_clock::now() - started > std::chrono::seconds(120)) {
+      g_search_gave_up.store(true, std::memory_order_release);
+      break;
+    }
     SetStatus("Looking for the game's quality table");
-    std::this_thread::sleep_for(std::chrono::seconds(3));
+    std::this_thread::sleep_for(std::chrono::seconds(wait_seconds));
+    wait_seconds = std::min(wait_seconds * 2u, 24u);
   }
   std::uint32_t applied_generation = ~0u;
   while (true) {

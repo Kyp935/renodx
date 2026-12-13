@@ -32,9 +32,12 @@
 
 #include <include/reshade.hpp>
 
+#include "exe_build.hpp"
+
 namespace renodx::games::detroitbecomehuman::dlss::jitter_patch {
 
-inline constexpr std::uintptr_t kPatternRva = 0x16C940u;
+// Epic RVA 0x16C940; Steam Build 12158144 0x16C2A0 (Dec 13 2026, exe_build.hpp: the same bytes found once).
+inline constexpr exe_build::Rva kPattern = {0x16C940u, 0x16C2A0u};
 // FUN_14016c940's first bytes in the Epic build (and the analysed copy): mov [rsp+10],rbx; push rdi; sub rsp,20;
 // mov rax,[rcx]; mov rdi,rdx; mov ebx,r8d; movsxd rdx,[rax+0C]; cmp edx,11.
 inline constexpr std::uint8_t kExpectedStart[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC,
@@ -79,8 +82,9 @@ inline bool Install(float render_scale) {
   if (g_installed.load(std::memory_order_acquire)) return true;
   auto* module = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr));
   if (module == nullptr) return false;
-  auto* target = module + kPatternRva;
-  if (std::memcmp(target, kExpectedStart, sizeof(kExpectedStart)) != 0) {
+  const std::uintptr_t rva = kPattern.Get();
+  auto* target = module + rva;
+  if (rva == 0u || std::memcmp(target, kExpectedStart, sizeof(kExpectedStart)) != 0) {
     reshade::log::message(reshade::log::level::warning,
                           "Detroit jitter: this DetroitBecomeHuman.exe is not the build the jitter patch was made for "
                           "(its pattern function differs); the game's own jitter is kept.");

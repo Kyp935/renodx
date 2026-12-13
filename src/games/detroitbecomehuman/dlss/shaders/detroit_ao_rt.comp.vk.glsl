@@ -356,6 +356,9 @@ void main() {
   // frame-old copy of the start surface faces away from the ray and is skipped in hardware, so moving objects need
   // only a small gap (at most 3 cm); the 10 cm default hid the band where a body meets the ground.
   float moving_near_t = clamp(rtao.options.x == 1u ? min(pc.split.z, 0.03) : pc.split.z, near_t, radius * 0.9);
+  // Dec 12 2026 (root cause D, test builds' "aoscene=1"): info.w = 1: the traced scene is this frame's, so moving objects
+  // are current and take the static near distance.
+  if (rtao.info.w == 1u) moving_near_t = near_t;
   int rays = clamp(int(pc.quality.x + 0.5), 1, 16);
   uint test_mask = uint(pc.split.w + 0.5);
   // 3 (Dec 5 2026, test word "aomask=3"; the author's bedroom outlines): only objects that are not alpha-tested (instance mask
@@ -370,6 +373,8 @@ void main() {
     ray_mask = (ray_mask & ~0x81u) | ((ray_mask & 0x01u) != 0u ? 0x40u : 0u);
     if (static_mask == 0x01u) static_mask = 0x40u;
   }
+  ray_mask &= ~0x04u;  // Dec 8 2026: objects from the sun shadow map are for the reflection rays only
+  ray_mask &= ~0x08u;  // Dec 8 2026: glass-only instances (RT glass, rt_poc.cpp kMaskGlass) are for the glass pass only
   vec3 t;
   vec3 b;
   Basis(n, t, b);

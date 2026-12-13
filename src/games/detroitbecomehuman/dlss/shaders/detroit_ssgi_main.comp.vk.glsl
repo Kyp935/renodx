@@ -773,8 +773,16 @@ void main() {
   }
 
   vec3 surface_position = ViewspacePosition(uv, view_z);
+  // Dec 10 2026 review: at the screen border the clamped neighbour is this pixel's own depth placed one pixel further
+  // out, i.e. a fake surface facing the camera. Leave that side out of the normal (edges only for the normal; the
+  // stored edges above are unchanged).
+  vec4 normal_edges = edges;
+  if (pixel.x == 0) normal_edges.x = 0.0;
+  if (pixel.x == size.x - 1) normal_edges.y = 0.0;
+  if (pixel.y == 0) normal_edges.z = 0.0;
+  if (pixel.y == size.y - 1) normal_edges.w = 0.0;
   vec3 normal = CalculateNormal(
-      edges, surface_position,
+      normal_edges, surface_position,
       ViewspacePosition(uv + vec2(-1.0, 0.0) * pixel_size, left_z),
       ViewspacePosition(uv + vec2(1.0, 0.0) * pixel_size, right_z),
       ViewspacePosition(uv + vec2(0.0, -1.0) * pixel_size, top_z),

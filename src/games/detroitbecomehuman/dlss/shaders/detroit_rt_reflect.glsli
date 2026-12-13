@@ -28,6 +28,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 #endif
 
 #include "detroit_rt_common.glsli"
+#include "detroit_rt_memory_store.glsli"  // Dec 11 2026: material-shaded hits teach the colour memory (memlearn)
 
 // Pixels left of this percentage of the width are not touched (split view).
 layout(constant_id = 0) const int kRtSplitPercent = 0;
@@ -76,6 +77,7 @@ struct RayResult {
 // become 43 in main() when the ray's final weight is under half. Early outs (main): red = not
 // traced (no SSR normal), purple = too rough, dark grey = flagged but no specular colour.
 vec3 WhyColour(int reason) {
+  if (reason == 50) return vec3(1.0, 0.55, 0.8);   // pink: the object's own texture, lit by the sun (materials)
   if (reason == 40) return vec3(0.0, 1.0, 0.0);    // green (#00FF00): colour from the screen
   if (reason == 41) return vec3(1.0, 0.0, 1.0);    // magenta (#FF00FF): hit hidden / off screen, no colour
   if (reason == 42) return vec3(1.0, 1.0, 0.0);    // yellow (#FFFF00): nothing within reach
@@ -94,7 +96,15 @@ vec3 WhyColour(int reason) {
 // Per ray (TraceRayRt): where it started, went and hit.
 vec3 g_rt_p0 = vec3(0.0);       // the reflecting point (view space)
 vec3 g_rt_dir = vec3(0.0);      // the ray's direction (view space)
-vec3 g_rt_half = vec3(0.0);     // the half vector the ray was made from
+vec3 g_rt_half = vec3(0.0);     // the normal the reflection's motion mirrors about (the surface's, Dec 10 2026)
+// Dec 10 2026 (flicker review): what MaterialShade blended this ray (reset in TraceRayRt). With a memory cell for the
+// hit, ApplyMemory gives the material the memory's brightness and keeps only its texture detail (see there).
+bool g_mat_applied = false;
+vec3 g_mat_shaded = vec3(0.0);     // the material's own shaded colour
+vec3 g_mat_kept_colour = vec3(0.0);
+float g_mat_kept = 0.0;            // the screen's weight before the material
+float g_mat_added = 0.0;           // the material's weight
+float g_rt_roughness = 0.0;     // the reflecting surface's roughness (ray cones for the hit's texture, Dec 8 2026)
 int g_rt_hit_instance = -1;     // the instance the ray hit
 float g_rt_hit_t = 0.0;         // ... at this distance from the ray's start
 bool g_learn_object = false;    // this ray teaches its hit object's colour (main: ray 0, 1 pixel in 64)
@@ -103,6 +113,7 @@ vec3 g_rt_hit_view = vec3(0.0);
 int g_rt_holes = 0;             // see-through hits this ray stepped past (TraceRayRt)
 bool g_rt_screen_hidden = false;  // the depth check found something else in front of the hit (pop finder word 9)
 uint g_rt_hit_primitive = 0u;   // the triangle the ray hit (surface colours)
+vec2 g_rt_hit_bary = vec2(0.0);  // ... and where on it (native RT step 2: materials)
 
 // Is the hit something the camera sees through (source check, Dec 1: URTI "a ray that hits a card where
 // the camera sees through it ... steps on to the next hit"; on screen: "if the camera sees further than
@@ -146,8 +157,52 @@ ivec2 g_spec_pix = ivec2(0);    // the pixel in the game's render-size images (z
 // have a table entry after the job entries: 3 uvec4 per instance (instance index = job index). The game's bindless
 // set is set 4: its textures (b12) and its material buffers (b34), read exactly as its shaders read them.
 layout(set = 4, binding = 12) uniform sampler2D LeafTextures[];
+// DGI's own texture array and this fill's translation table (item 23, Dec 12 2026; detroit_rt_common.glsli).
+layout(set = 2, binding = 11) uniform sampler2D RtTexMirror[];
+layout(set = 2, binding = 12, std430) readonly buffer RtTexMap { uint words[]; } rt_texmap;
 layout(set = 4, binding = 34, std430) readonly buffer LeafMaterial { uint words[]; } LeafMaterials[];
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer LeafU32 { uint v; };
+// Dec 9 2026: the cut-out set as set 5 (the game's foliage draws use bindless layouts without the GI bindings; set 5 is
+// set 4 again when there is none). The leaf test reads its textures and materials there.
+layout(set = 5, binding = 12) uniform sampler2D LeafCutTextures[];
+layout(set = 5, binding = 34, std430) readonly buffer LeafCutMaterial { uint words[]; } LeafCutMaterials[];
+
+// ---- The game's baked GI at hits (Dec 8 2026; game shader code research, from 0x09CDCB92) --------------------------
+// The same bindings of the game's set 1 (bound here as set 4 with the game's own dynamic offsets of this frame).
+struct GiProbeGridInfo {
+  vec4 vGridOriginAndIntensity;
+  vec4 vTexelAndCellSize;
+  vec4 vGridEnd;
+  vec4 vRotation;
+  vec4 vColor;
+  float fOctreeSize;
+  uint iOctreeHashSize;
+  uint iOctreeHashSizeBits;
+  uint iOctreeMaxDepth;
+};
+struct GiLpv {
+  GiProbeGridInfo grid;
+  uint hash_table;
+  uint tex_coords;
+  uint sh_r;
+  uint sh_g;
+  uint sh_b;
+  uint pad0;
+  uint pad1;
+  uint pad2;
+};
+// RT_NO_GAME_GI (Dec 10 2026): the variant for the game's bindless layouts without its GI bindings (the Hostage level's
+// main draws use only those): set 4 then has textures b12 and materials b34 only; GI, zones and object words are absent.
+#ifndef RT_NO_GAME_GI
+#define RT_NO_GAME_GI 0
+#endif
+#if !RT_NO_GAME_GI
+layout(set = 4, binding = 58, std140) uniform GiLpvArray { GiLpv lpv[32]; } gi_lpv;
+layout(set = 4, binding = 25, std430) readonly buffer GiHashLayout { int v[]; } GiHash[];
+layout(set = 4, binding = 26, std430) readonly buffer GiCoordsLayout { int v[]; } GiCoords[];
+layout(set = 4, binding = 33, std430) readonly buffer GiObjectLayout { uint words[]; } GiObjects[];
+layout(set = 4, binding = 13) uniform sampler3D GiTextures[];
+#endif
 
 // One vertex's UV (format: 1 two floats, 2 two halves, 3 two 16-bit unorm, 4 two 16-bit snorm).
 vec2 LeafUv(uint64_t base, uint stride, uint format, uint index) {
@@ -161,7 +216,7 @@ vec2 LeafUv(uint64_t base, uint stride, uint format, uint index) {
 
 // False where the game's shader would discard this point of the candidate triangle (a gap between leaves).
 bool LeafKeeps(uint instance, uint primitive, vec2 bary, float t) {
-  const uint base = rt_jobs.capacity + instance * 3u;
+  const uint base = rt_jobs.capacity + instance * 4u;  // 4 uvec4 per instance since Dec 8 2026 (materials)
   const uvec4 a = rt_jobs.entries[base];
   const uvec4 b = rt_jobs.entries[base + 1u];
   const uvec4 c = rt_jobs.entries[base + 2u];  // bounds (Dec 8 2026, GPU crash): UV vertices, textures, materials
@@ -178,13 +233,22 @@ bool LeafKeeps(uint instance, uint primitive, vec2 bary, float t) {
             + LeafUv(uv_base, b.y, format, i2) * bary.y;
   if ((b.z & 8u) != 0u) uv.y = -uv.y;
   const uint word = (b.z >> 8u) & 255u;
-  if (word >= uint(LeafMaterials[nonuniformEXT(b.x)].words.length())) return true;  // past the material's data: solid
-  const uint texture_index = LeafMaterials[nonuniformEXT(b.x)].words[word];
+  if (word >= uint(LeafCutMaterials[nonuniformEXT(b.x)].words.length())) return true;  // past the material's data: solid
+  const uint texture_index = LeafCutMaterials[nonuniformEXT(b.x)].words[word];
   if (texture_index >= c.y) return true;  // texture outside the game's array: solid
-  // A coarser mip further away (the reflection's footprint grows with distance); full detail within 1 m.
-  const float lod = clamp(log2(max(t, 1.0)), 0.0, 6.0);
-  const vec4 texel = textureLod(LeafTextures[nonuniformEXT(texture_index)], uv, lod);
-  return texel[(b.z >> 1u) & 3u] >= uintBitsToFloat(b.w);
+  // Dec 8 2026 (RT research, Q1; the author: leaves are flat cards): at coarse mips a cut-out texture's alpha averages over
+  // leaves and gaps and stays above the game's 0.2-0.5 cut almost everywhere (Castano, alpha mipmaps), so the test kept
+  // nearly every hit. The test reads mip 0-1 only (the cut-out shape stays sharp; the cost is a few more cache misses).
+  const float lod = clamp(log2(max(t, 1.0)) - 3.0, 0.0, 1.0);
+  const vec4 texel = textureLod(LeafCutTextures[nonuniformEXT(texture_index)], uv, lod);
+  const bool keeps = texel[(b.z >> 1u) & 3u] >= uintBitsToFloat(b.w);
+  // Dec 9 2026 (leaves still flat on Dec 8, before the bound-set fixes): candidates tested, kept (leaf), passed (gap),
+  // on 1 pixel in 256 (frame words 345-347).
+  if ((gl_GlobalInvocationID.x & 15u) == 0u && (gl_GlobalInvocationID.y & 15u) == 0u) {
+    atomicAdd(rt_memory_stats[kRtFrameStats + 345u], 1u);
+    atomicAdd(rt_memory_stats[kRtFrameStats + (keeps ? 346u : 347u)], 1u);
+  }
+  return keeps;
 }
 #endif
 
@@ -338,6 +402,76 @@ vec3 RtAimedCubemap(vec3 P, vec3 hit, float roughness, out float coverage) {
   coverage = 1.0 - remaining;
   return max(sum, vec3(0.0));
 }
+
+// The game's ComputeIBL at a ray-traced hit (Dec 11 2026, rebuild Phase 3; test builds' "hitibl", header row 266 z,
+// off by default): the shiny part of a hit's ambient light from the game's own cubemaps, as its cubemap pass
+// (0x32EC9A05) does for a screen pixel: probes of the hit's light cluster, zone filter, extent fade, box-projected
+// reflection mixed with the plain one by smoothstep(0.2, 0.6, roughness), mip = roughness x the probe's mip range,
+// front-to-back blend. Off-screen hits use the nearest cluster on screen: its probes are only candidates, each one is
+// still weighed by where the hit is in its box, so a wrong candidate adds nothing. coverage 0: no probe holds the hit.
+vec3 RtHitIbl(vec3 hit, vec3 R, float roughness, out float coverage) {
+  coverage = 0.0;
+  const uint eye = min(rt_aim_pass._uEyeIndex, 1u);
+  const uint cw = rt_aim_cluster._ClusterInfo._uiFinestMipWidth;
+  const uint ch = rt_aim_cluster._ClusterInfo._uiFinestMipHeight;
+  const uint cd = rt_aim_cluster._ClusterInfo._uiFinestMipDepth;
+  if (cw == 0u || ch == 0u || cd == 0u || !(hit.z < 0.0)) return vec3(0.0);
+  const vec4 cp = rt_aim_cluster._ClusterInfo._mClusterProjMatrix * vec4(hit, 1.0);
+  if (!(abs(cp.w) > 1.0e-6)) return vec3(0.0);
+  const vec3 cn = clamp(cp.xyz / cp.w, vec3(-1.0), vec3(1.0));
+  const int cx = clamp(int(float(cw) * (cn.x * 0.5 + 0.5)), 0, int(cw) - 1);
+  const int cy = clamp(int(float(ch) * (cn.y * 0.5 + 0.5)), 0, int(ch) - 1);
+  const int cz = clamp(int(log(max(-hit.z * rt_aim_cluster._ClusterInfo._fInvNearP, 1.0e-6))
+                           * rt_aim_cluster._ClusterInfo._fRcpLogZSliceGeomFactor), 0, int(cd) - 1);
+  const uint cell = (uint(cx) + uint(cy) * cw + uint(cz) * rt_aim_cluster._ClusterInfo._uiFinestMipWidthHeight) * 3u + 1u;
+  if (cell >= uint(rt_aim_cells.length())) return vec3(0.0);
+  const uint first = rt_aim_cells[cell].LightFirstIndex;
+  const uint count = min(rt_aim_cells[cell].LightCount, 128u);
+  const uint index_count = uint(rt_aim_indices.length());
+  if (first > index_count || count > index_count - first) return vec3(0.0);
+  const ivec2 zone_size = textureSize(rt_aim_zone, 0);
+  if (zone_size.x <= 0 || zone_size.y <= 0) return vec3(0.0);
+  const uint zone = uint((texelFetch(rt_aim_zone, clamp(g_spec_pix, ivec2(0), zone_size - 1), 0).x * 255.0) + 0.1);
+  const uint zone_bit = zone < 32u ? (1u << zone) : 0u;
+  const float box_mix = smoothstep(0.2, 0.6, roughness);
+  vec3 sum = vec3(0.0);
+  float remaining = 1.0;
+  for (int i = int(count) - 1; i >= 0; --i) {
+    const uint p = rt_aim_indices[first + uint(i)];
+    if (p >= 128u) continue;
+    const uint mask = uint(rt_aim_ibl._aArray[p]._vfExtentSceneZone.w);
+    if (!(zone >= 32u || mask == 0u || (zone_bit & mask) != 0u)) continue;
+    const mat4 vs_to_ls = rt_aim_ibl._aArray[p]._mVsToLs[eye];
+    const vec4 params = rt_aim_ibl._aArray[p]._vfParameters;
+    const vec3 p_ls = (vs_to_ls * vec4(hit, 1.0)).xyz;
+    const vec3 fade = smoothstep(vec3(params.x), vec3(1.0), abs(p_ls / rt_aim_ibl._aArray[p]._vfExtentSceneZone.xyz));
+    const float w = (1.0 - fade.x) * (1.0 - fade.z) * (1.0 - fade.y);
+    if (!(w > 0.0)) continue;
+    const vec3 r_raw = mat3(vs_to_ls) * R;
+    const vec3 r_ls = normalize(r_raw);
+    const vec3 t3 = max((rt_aim_ibl._aArray[p]._vfLsBoxMax.xyz - p_ls) / r_ls,
+                        (rt_aim_ibl._aArray[p]._vfLsBoxMin.xyz - p_ls) / r_ls);
+    const vec3 dir_ls = mix(normalize(p_ls + r_ls * min(min(t3.x, t3.y), t3.z)), r_raw, box_mix);
+    vec3 dir = params.z > 0.0 ? dir_ls : mat3(rt_aim_ibl._aArray[p]._mLsToWs) * dir_ls;
+    dir.y = -dir.y;
+    const uint t0 = rt_aim_ibl._aArray[p]._uiSpecular0TextureIndex;
+    if (t0 >= 128u) continue;
+    const float mip = max(roughness * params.y, 0.0);
+    vec3 colour = textureLod(rt_aim_cubes[nonuniformEXT(t0)], dir, mip).xyz;
+    const float blend = rt_aim_ibl._aArray[p]._fUVSpecularBlend;
+    const uint t1 = rt_aim_ibl._aArray[p]._uiSpecular1TextureIndex;
+    if (blend != 0.0 && t1 < 128u) colour = mix(colour, textureLod(rt_aim_cubes[nonuniformEXT(t1)], dir, mip).xyz, blend);
+    sum += colour * params.w * (remaining * w);
+    remaining *= (1.0 - w);
+    if (remaining < 1.0e-4) break;
+  }
+  coverage = 1.0 - remaining;
+  if (any(isnan(sum)) || any(isinf(sum))) {
+    coverage = 0.0;
+    return vec3(0.0);
+  }
+  return max(sum, vec3(0.0));
+}
 #endif  // RT_AIM
 
 // Motion vector of a reflection whose (virtual) hit point is hit_view, as the
@@ -383,7 +517,12 @@ RayResult TraceRayRt(vec2 uv0, vec3 P0, vec3 N, vec3 H, vec3 R, float roughness,
   result.px_per_rad = 0.0;
   g_rt_p0 = P0;
   g_rt_dir = R;
-  g_rt_half = H;
+  // Dec 10 2026 (flicker review: "reflections move off objects"): the reflection's motion mirrors the hit about the
+  // surface's own normal, not the GGX-sampled half vector (new every frame with the blue noise, so the reprojected
+  // point jumped each frame on rough surfaces). The usual virtual-point rule (FidelityFX SSSR, NRD) uses the normal.
+  g_rt_half = N;
+  g_mat_applied = false;
+  g_rt_roughness = roughness;
   g_rt_hit_instance = -1;
   g_rt_hit_known = false;
   g_rt_holes = 0;
@@ -415,7 +554,9 @@ RayResult TraceRayRt(vec2 uv0, vec3 P0, vec3 N, vec3 H, vec3 R, float roughness,
   for (;;) {
 #if RT_LEAF_ALPHA
     // Not forced opaque: the leaf instances report candidates, confirmed where the game's texture is not cut out.
-    rayQueryInitializeEXT(query, RtScene, gl_RayFlagsNoneEXT, mask & 0xFFu, origin, t_min, R, max_t);
+    // Never 0x08 alone (Dec 8 2026: glass-only instances, the glass pass's camera rays; glass that writes depth keeps its
+    // usual bits too and is seen as before).
+    rayQueryInitializeEXT(query, RtScene, gl_RayFlagsNoneEXT, mask & 0xF7u, origin, t_min, R, max_t);
     while (rayQueryProceedEXT(query)) {
       if (rayQueryGetIntersectionTypeEXT(query, false) == gl_RayQueryCandidateIntersectionTriangleEXT
           && LeafKeeps(uint(rayQueryGetIntersectionInstanceIdEXT(query, false)),
@@ -426,7 +567,7 @@ RayResult TraceRayRt(vec2 uv0, vec3 P0, vec3 N, vec3 H, vec3 R, float roughness,
       }
     }
 #else
-    rayQueryInitializeEXT(query, RtScene, gl_RayFlagsOpaqueEXT, mask & 0xFFu, origin, t_min, R, max_t);
+    rayQueryInitializeEXT(query, RtScene, gl_RayFlagsOpaqueEXT, mask & 0xF7u, origin, t_min, R, max_t);  // not 0x08
     while (rayQueryProceedEXT(query)) {
     }
 #endif
@@ -436,6 +577,7 @@ RayResult TraceRayRt(vec2 uv0, vec3 P0, vec3 N, vec3 H, vec3 R, float roughness,
     t = rayQueryGetIntersectionTEXT(query, true);
     hit_instance = rayQueryGetIntersectionInstanceIdEXT(query, true);
     g_rt_hit_primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, true));
+    g_rt_hit_bary = rayQueryGetIntersectionBarycentricsEXT(query, true);
     hit_view = origin + R * t;
     if (g_rt_holes >= hole_hops || !SeeThroughAt(hit_view, eye, hit_instance)) break;
     ++g_rt_holes;
@@ -463,7 +605,24 @@ RayResult TraceRayRt(vec2 uv0, vec3 P0, vec3 N, vec3 H, vec3 R, float roughness,
   const float surface_z = surface_ray.z / d;
   bool borrowed = false;
   float borrow_fade = 1.0;
-  if (abs(surface_z - hit_view.z) > 0.03 * abs(hit_view.z) + 0.03) {
+  // Dec 10 2026 (flicker probe, Eden Club side window: ~1 % of glass pixels a frame switched between the screen's colour
+  // and their own material): one texel's depth with a hard limit flips with the upscaler's sub-pixel jitter at edges.
+  // The usual screen-hit validation is a footprint test with a confidence fade (FidelityFX SSSR's depth-buffer
+  // thickness check, hybrid RT screen lookups): the best match of the texel and its four neighbours decides, and the
+  // screen's weight fades out over the last half of the limit, so the material fills in gradually, not all at once.
+  const float depth_limit = 0.03 * abs(hit_view.z) + 0.03;
+  float best_gap = abs(surface_z - hit_view.z);
+  for (int k = 0; k < 4; ++k) {
+    const ivec2 o = k == 0 ? ivec2(1, 0) : (k == 1 ? ivec2(-1, 0) : (k == 2 ? ivec2(0, 1) : ivec2(0, -1)));
+    const ivec2 q = clamp(hit_texel + o, ivec2(0), ivec2(out_size) - 1);
+    const float dq = texelFetch(DepthSampler, q, 0).x;
+    if (!(dq > 0.0)) continue;
+    const vec3 ray_q =
+        (CB._mInvProjection[eye] * vec4((vec2(q) * CB._fOutputViewportInverseSize) * 2.0 - 1.0, 0.0, 1.0)).xyz;
+    best_gap = min(best_gap, abs(ray_q.z / dq - hit_view.z));
+  }
+  const float screen_confidence = 1.0 - smoothstep(0.5, 1.0, best_gap / depth_limit);
+  if (best_gap > depth_limit) {
     // Hidden. gap > 0: the screen's surface is in front of the hit (view space looks down -z).
     g_rt_screen_hidden = true;
     const float kBorrowAnyGap = 0.1;  // m: any surface this close in front (layered clothing)
@@ -488,7 +647,9 @@ RayResult TraceRayRt(vec2 uv0, vec3 P0, vec3 N, vec3 H, vec3 R, float roughness,
       // instances (not the F6 probe mask): it stands for what the screen shows.
       const float hit_distance = length(hit_view);
       rayQueryEXT camera_query;
-      rayQueryInitializeEXT(camera_query, RtScene, gl_RayFlagsOpaqueEXT, 0xFFu, vec3(0.0),
+      // Not the shadow-map objects (0x04): they stand for what the screen does NOT show (Dec 8 2026 bug skim).
+      // Nor the glass-only instances (0x08, Dec 8 2026).
+      rayQueryInitializeEXT(camera_query, RtScene, gl_RayFlagsOpaqueEXT, 0xF3u, vec3(0.0),
                             0.0, hit_view / max(hit_distance, 1.0e-4), max(hit_distance - 0.02, 0.0));
       while (rayQueryProceedEXT(camera_query)) {
       }
@@ -519,7 +680,7 @@ RayResult TraceRayRt(vec2 uv0, vec3 P0, vec3 N, vec3 H, vec3 R, float roughness,
     const vec2 prev_xy = (CB._mInvPrevProjection[eye]
                           * vec4(prev_uv.x * 2.0 - 1.0, prev_uv.y * 2.0 - 1.0, 0.0, 1.0)).xy
                          * (-prev_hit.z);
-    const vec3 prev_normal = (CB._mVsPosToPrevVsPos[eye] * vec4(H, 0.0)).xyz;
+    const vec3 prev_normal = (CB._mVsPosToPrevVsPos[eye] * vec4(N, 0.0)).xyz;  // the surface's normal (see g_rt_half)
     const vec3 prev_origin = (CB._mVsPosToPrevVsPos[eye] * vec4(P0, 1.0)).xyz;
     const vec3 delta = vec3(prev_xy, prev_hit.z) - prev_origin;
     const vec3 mirrored = prev_origin + (delta - (prev_normal * (2.0 * dot(delta, prev_normal))));
@@ -533,7 +694,14 @@ RayResult TraceRayRt(vec2 uv0, vec3 P0, vec3 N, vec3 H, vec3 R, float roughness,
            * (((CB._fBlurFactor * length(hit_view - P0)) * (roughness * roughness)) / max(clip.w, 1.0e-4))),
       0.0, 10.0);
   vec3 colour = vec3(0.0);
-  if (colour_uv.x != -1.0) colour = textureLod(ColorSampler, colour_uv, max(0.0, mip)).xyz;
+  // Test builds' "screenmip=" (Dec 10 2026, flicker probe: screen-coloured glass hits jumped x1.7+ on ~5 % of probes a
+  // frame, same object, still camera): the lowest level the screen's colour is read at (header row 265 w, a float; 0 =
+  // as before). The screen is this frame's jittered, not yet anti-aliased picture: a sharp read copies its sub-pixel
+  // shimmer into mirror reflections.
+  const float min_mip = uintBitsToFloat(rt_jobs.entries[rt_jobs.capacity * 5u + 265u].w);  // GiHeaderBase() + 265
+  if (colour_uv.x != -1.0) {
+    colour = textureLod(ColorSampler, colour_uv, max(max(0.0, mip), min_mip > 0.0 && min_mip < 8.0 ? min_mip : 0.0)).xyz;
+  }
   // The game's SSR fades hits towards the screen top (its rays leave the screen there); the colour memory fills the
   // rest. Bit 10 (Dec 4 2026 test, the floor "smoke": the rock wall's floor reflection was mostly memory): a hit
   // checked against the depth buffer is on screen wherever it is, so it keeps its full weight.
@@ -547,7 +715,8 @@ RayResult TraceRayRt(vec2 uv0, vec3 P0, vec3 N, vec3 H, vec3 R, float roughness,
   const float edge_fade = smoothstep(0.0, kEdgeFadeWidth, edge_dist);
   const float distance_fade = 1.0 - clamp((t / full_t - 0.6) * 2.5, 0.0, 1.0);  // the uncapped length
   result.color = colour;
-  result.weight = distance_fade * (top_fade_sq * top_fade_sq) * edge_fade * borrow_fade;
+  result.weight = distance_fade * (top_fade_sq * top_fade_sq) * edge_fade * borrow_fade
+                  * (borrowed ? 1.0 : screen_confidence);
   result.hit_px = hit_uv * out_size;
   result.px_per_rad = length(hit_view - P0) / max(-hit_view.z, 1.0e-4)
                       * 0.5 * abs(CB._mProjection[eye][1][1]) * out_size.y;
@@ -571,6 +740,9 @@ uint g_memory_found = 0u;
 uint g_memory_led = 0u;
 uint g_memory_facing_away = 0u;
 bool g_memory_count = true;  // false for the look-past-characters re-trace (a ray is counted once)
+// RT glass (Dec 8 2026, detroit_rt_glass): its mirror rays have no denoiser, so their memory look-ups take no jitter
+// (it moves every frame). The reflection trace leaves this false (no change there).
+bool g_memory_no_jitter = false;
 const float kObjectColourWeight = 0.75;  // how much of a reflection an object's average colour may give
 // ... and a triangle group's surface colour (ours: more local than one colour per object, still coarse
 // on big triangles: URTI v84 "a single colour per 256th of an object" gave flat patches).
@@ -580,6 +752,7 @@ bool g_rt_mirror_hit = false;  // this ray's hit is marked mostly reflection (Ap
 
 // The colour memory at a known hit (hidden, off screen, or the faded part of an on-screen hit). The
 // real hidden point beats a borrowed guess, as DGI's cache did.
+
 void ApplyMemory(inout RayResult r, vec2 uv0, uint eye, uint seed) {
   if (!g_rt_hit_known || !MemoryLookupsOn() || (r.weight >= 0.999 && r.reason != 44)) return;
   bool moving = false;
@@ -609,7 +782,8 @@ void ApplyMemory(inout RayResult r, vec2 uv0, uint eye, uint seed) {
   const uint h1 = MemoryHash(h0);
   const uint h2 = MemoryHash(h1);
   const vec3 jitter = (vec3(float(h0 >> 8u), float(h1 >> 8u), float(h2 >> 8u)) * (1.0 / 16777216.0) - 0.5)
-                      * float(uint(max(sp.cache2.w, 0.0) + 0.5) & 1u);  // RtPocMemoryJitter (bit 0; bit 1 the mirror fix)
+                      * float(uint(max(sp.cache2.w, 0.0) + 0.5) & 1u)  // RtPocMemoryJitter (bit 0; bit 1 the mirror fix)
+                      * (g_memory_no_jitter ? 0.0 : 1.0);
   float memory_weight = 0.0;
   remembered = vec3(0.0);
   found = false;
@@ -637,6 +811,22 @@ void ApplyMemory(inout RayResult r, vec2 uv0, uint eye, uint seed) {
     }
     return;
   }
+  // Dec 10 2026 (flicker review; the author: Object Materials + Off-Screen Objects flicker, "no sun" mostly fixes it): a
+  // material-shaded hit takes its brightness from the memory cell (learned over frames from how the game itself lit
+  // this spot on screen) and keeps the material's texture detail (its colour relative to its own brightness). The sun
+  // ray, the ambient source (game GI / distance map) and found / not-found switches then change detail, not
+  // brightness. Ratio limited to 1/4 - 4. Test builds' "matlum=0" (header row 266 y = 1): as before.
+  if (g_mat_applied && rt_jobs.entries[rt_jobs.capacity * 5u + 266u].y != 1u) {  // GiHeaderBase() + 266
+    const vec3 lw = vec3(0.2126, 0.7152, 0.0722);
+    const float mat_lum = dot(max(g_mat_shaded, vec3(0.0)), lw);
+    const float mem_lum = dot(max(remembered, vec3(0.0)), lw);
+    if (mat_lum > 1.0e-5 && mem_lum > 1.0e-5) {
+      const vec3 detail = g_mat_shaded * clamp(mem_lum / mat_lum, 0.25, 4.0);
+      // Trust the memory's brightness as much as the cell is trusted.
+      const vec3 adjusted = mix(g_mat_shaded, detail, clamp(memory_weight, 0.0, 1.0));
+      r.color = (g_mat_kept_colour * g_mat_kept + adjusted * g_mat_added) / max(g_mat_kept + g_mat_added, 1.0e-4);
+    }
+  }
   const float screen_weight = r.weight;
   bool leads;
   if (r.reason == 44) {
@@ -660,6 +850,1131 @@ void ApplyMemory(inout RayResult r, vec2 uv0, uint eye, uint seed) {
   const vec4 clip = CB._mProjection[eye] * vec4(g_rt_hit_view, 1.0);
   r.hit_px = clip.w > 0.0 ? ((clip.xy / clip.w) * 0.5 + 0.5) * vec2(CB._uiOutputViewportSize) : vec2(-1.0e4);
 }
+
+#if RT_LEAF_ALPHA
+// ---- Native RT step 2 (Dec 8 2026): the hit object's own material -------------------------------------------------
+// Table words (rt_poc.cpp MaterialEntry): c.w bit 24 = a base colour texture (bits 0-7 its word in S_MATERIAL, bit 25 v
+// negated); d = the positions (address, stride, vertex count). The texture is read through the game's bindless set
+// exactly as the leaves' cut-out test does. Light: the sun (RtParams.view rows 0-1: view-space direction, colour, the
+// scale fitted to the screen) with one shadow ray, plus the sky and distance map along the normal as ambient.
+// Frame words 328 hits with an entry, 329 shaded, 332 sunlit, 333 outside the bounds, 330/331/334 the fit's sums.
+// The GI header after the leaf table (rt_poc.cpp): rows 0-2 = the game's view -> world, row 3 = (_fGIIntensity, on,
+// object buffer count bits, 3D texture count bits).
+uint GiHeaderBase() { return rt_jobs.capacity * 5u; }
+bool GiOn() {
+  const uint b = GiHeaderBase() + 3u;
+  return b < uint(rt_jobs.entries.length()) && uintBitsToFloat(rt_jobs.entries[b].y) > 0.5;
+}
+
+uint GiPart1By2(uint n) {
+  n = (n ^ (n << 16u)) & 0xFF0000FFu;
+  n = (n ^ (n << 8u)) & 0x0300F00Fu;
+  n = (n ^ (n << 4u)) & 0x030C30C3u;
+  n = (n ^ (n << 2u)) & 0x09249249u;
+  return n;
+}
+
+#if !RT_NO_GAME_GI
+// One zone's baked GI at world point P with world normal N (the game's lookup; misses are black, as the game's).
+// found = false when the zone has no data or the walk ran out (our guards; the game has none).
+vec3 GiZone(uint z, vec3 P, vec3 N, uint textures, out bool found) {
+  found = false;
+  const GiProbeGridInfo g = gi_lpv.lpv[z].grid;
+  if (!(g.fOctreeSize > 0.0) || g.iOctreeMaxDepth > 10u || g.iOctreeHashSize == 0u || g.iOctreeHashSizeBits == 0u
+      || g.iOctreeHashSizeBits > 31u) {
+    return vec3(0.0);
+  }
+  const uint hash_index = gi_lpv.lpv[z].hash_table;
+  const uint coords_index = gi_lpv.lpv[z].tex_coords;
+  const uint shr = gi_lpv.lpv[z].sh_r, shg = gi_lpv.lpv[z].sh_g, shb = gi_lpv.lpv[z].sh_b;
+  if (shr >= textures || shg >= textures || shb >= textures) return vec3(0.0);
+  // Dec 9 2026 (RT review 4): the hash / coords buffer numbers come from the game's zone row (junk or not yet written at a
+  // level start or zone change); row 263 after the GI header holds the layout's b25 / b26 counts (rt_poc.cpp FillScene).
+  const uint limits_row = GiHeaderBase() + 263u;
+  if (limits_row >= uint(rt_jobs.entries.length())) return vec3(0.0);
+  const uvec4 limits = rt_jobs.entries[limits_row];
+  if (limits.w != 1u || hash_index >= limits.x || coords_index >= limits.y) return vec3(0.0);
+  const uint hash_len = uint(GiHash[nonuniformEXT(hash_index)].v.length());
+  const uint coords_len = uint(GiCoords[nonuniformEXT(coords_index)].v.length());
+  const uint mask = g.iOctreeHashSize - 1u;
+  if (hash_len < g.iOctreeHashSize || coords_len < g.iOctreeHashSize) return vec3(0.0);
+  const vec3 o = g.vGridOriginAndIntensity.xyz;
+  const vec3 Pc = min(max(P, o), g.vGridEnd.xyz);
+  const vec3 rel = Pc - o;
+  const uint shift = 32u - g.iOctreeHashSizeBits;
+  const uvec3 c = uvec3(clamp(rel / g.fOctreeSize, 0.0, 0.99999) * float(1u << g.iOctreeMaxDepth));
+  uint key = ((GiPart1By2(c.z) << 2u) + (GiPart1By2(c.y) << 1u) + GiPart1By2(c.x)) | (1u << (g.iOctreeMaxDepth * 3u));
+  uint slot = ((key * 2654435761u) >> shift) & mask;
+  uint scale = 1u;
+  uint guard = 0u;
+  uint stored = uint(GiHash[nonuniformEXT(hash_index)].v[slot]);
+  while (stored != key && key != 1u && guard < 256u) {
+    while (stored != key && stored != 0u && guard < 256u) {
+      ++guard;
+      slot = (slot + 2u) & mask;
+      stored = uint(GiHash[nonuniformEXT(hash_index)].v[slot]);
+    }
+    if (stored != key) {
+      ++guard;
+      key >>= 3u;
+      scale <<= 1u;
+      slot = ((key * 2654435761u) >> shift) & mask;
+      stored = uint(GiHash[nonuniformEXT(hash_index)].v[slot]);
+    }
+  }
+  if (stored != key) return vec3(0.0);
+  const float cs = g.vTexelAndCellSize.w * float(scale);
+  if (!(cs > 0.0)) return vec3(0.0);
+  const uint pk = uint(GiCoords[nonuniformEXT(coords_index)].v[slot]);
+  const vec3 ts = g.vTexelAndCellSize.xyz;
+  const vec3 uvw = ts * (vec3(float(pk & 0x7FFFu), float((pk & 0x3FFFFFFFu) >> 15u), float(pk >> 30u)) + 0.5)
+                   + ((Pc - (o + floor(rel / cs) * cs)) / cs) * ts;
+  const vec4 R = textureLod(GiTextures[nonuniformEXT(shr)], uvw, 0.0);
+  const vec4 G = textureLod(GiTextures[nonuniformEXT(shg)], uvw, 0.0);
+  const vec4 B = textureLod(GiTextures[nonuniformEXT(shb)], uvw, 0.0);
+  const vec3 L0 = vec3(R.x, G.x, B.x);
+  const vec3 len = vec3(length(R.yzw), length(G.yzw), length(B.yzw));
+  const vec3 k = len / max(vec3(0.001), L0);
+  const vec3 a = (1.0 - k) / (1.0 + k);
+  const vec3 p = 1.0 + 2.0 * k;
+  const vec3 q = 0.5 * (1.0 + vec3(dot(R.yzw, N), dot(G.yzw, N), dot(B.yzw, N)) / max(vec3(0.001), len));
+  const vec3 e = max(vec3(0.0), L0 * (a + (1.0 - a) * (p + 1.0) * pow(abs(q), p))) * g.vColor.rgb
+                 * g.vGridOriginAndIntensity.w;
+  if (any(isnan(e)) || any(isinf(e))) return vec3(0.0);
+  found = true;
+  return e;
+}
+
+// The game's diffuse GI at a hit (view-space point / normal) of the object with this number: its zone and the
+// neighbour zone blended as the game does, x _fGIIntensity. found = false: use our own ambient.
+vec3 GameGiAt(vec3 p_view, vec3 n_view, uint object, out bool found) {
+  found = false;
+  if (!GiOn()) return vec3(0.0);
+  const uint b = GiHeaderBase();
+  const vec4 r0 = uintBitsToFloat(rt_jobs.entries[b]);
+  const vec4 r1 = uintBitsToFloat(rt_jobs.entries[b + 1u]);
+  const vec4 r2 = uintBitsToFloat(rt_jobs.entries[b + 2u]);
+  const uvec4 r3 = rt_jobs.entries[b + 3u];
+  const uint objects = r3.z;
+  const uint textures = r3.w;
+  if (object >= objects) return vec3(0.0);
+  if (uint(GiObjects[nonuniformEXT(object)].words.length()) < 76u) return vec3(0.0);
+  const vec3 P = vec3(dot(r0.xyz, p_view) + r0.w, dot(r1.xyz, p_view) + r1.w, dot(r2.xyz, p_view) + r2.w);
+  const vec3 N = normalize(vec3(dot(r0.xyz, n_view), dot(r1.xyz, n_view), dot(r2.xyz, n_view)));
+  const uint zone = GiObjects[nonuniformEXT(object)].words[68];
+  const uint neighbour = GiObjects[nonuniformEXT(object)].words[69];
+  const vec4 portal = uintBitsToFloat(uvec4(GiObjects[nonuniformEXT(object)].words[72], GiObjects[nonuniformEXT(object)].words[73],
+                                            GiObjects[nonuniformEXT(object)].words[74], GiObjects[nonuniformEXT(object)].words[75]));
+  vec3 acc = vec3(0.0);
+  for (uint i = 0u; i < 2u; ++i) {
+    const uint z = (i == 0u) ? zone : neighbour;
+    if (z >= 32u) continue;
+    bool zone_found;
+    const vec3 e = GiZone(z, P, N, textures, zone_found);
+    if (!zone_found) continue;
+    acc = (i == 0u || !found) ? e : mix(e, acc, max(0.5 * dot(N, portal.xyz) + 0.5, portal.w));
+    found = true;
+  }
+  return acc * uintBitsToFloat(r3.x);
+}
+
+#else
+vec3 GameGiAt(vec3 p_view, vec3 n_view, uint object, out bool found) {
+  found = false;
+  return vec3(0.0);
+}
+#endif
+
+vec3 MatPosition(uint64_t base, uint stride, uint index) {
+  const uint64_t at = base + uint64_t(index) * uint64_t(stride);
+  return vec3(uintBitsToFloat(LeafU32(at).v), uintBitsToFloat(LeafU32(at + uint64_t(4)).v),
+              uintBitsToFloat(LeafU32(at + uint64_t(8)).v));
+}
+
+void MatAddFloat(uint word, float v) {
+  uint expected = rt_memory_stats[kRtFrameStats + word];
+  for (int attempt = 0; attempt < 16; ++attempt) {
+    const uint desired = floatBitsToUint(uintBitsToFloat(expected) + v);
+    const uint seen = atomicCompSwap(rt_memory_stats[kRtFrameStats + word], expected, desired);
+    if (seen == expected) return;
+    expected = seen;
+  }
+}
+
+bool MaterialsOn() { return sp.view[2][0] > 0.5; }  // column 2, x = constants[8]
+
+// What MaterialSurface read, for MaterialBrdf (Dec 10 2026, RtPocBrdf): the UV before the base colour's tiling, the
+// material number, the texture level and the texture count.
+vec2 g_mat_uv_raw = vec2(0.0);
+float g_mat_uv_tiling = 1.0;  // Dec 13 2026: |scale x * scale y| of the base colour's UV tiling (raycone)
+uint g_mat_material = 0u;
+// DGI's own texture array (item 23, Dec 12 2026): set by MaterialSurface for BrdfChannel. g_mat_mirror: the fill's
+// translation table is valid (row 266 w bit 4); g_mat_reused: this hit's material is a remembered one (sources 3-5),
+// read through the mesh's stored DGI slots only; g_mat_fresh: this frame's own material, whose DGI slots are stored at
+// g_mat_cache_at (0 = no cache slot).
+bool g_mat_mirror = false;
+bool g_mat_reused = false;
+bool g_mat_fresh = false;
+uint g_mat_cache_at = 0u;
+// A stored DGI slot (DGI slot | generation << 16) that is live in this fill's table, or 0xFFFFFFFF.
+uint MirrorLiveSlot(uint packed) {
+  const uint dgi = packed & 0xFFFFu;
+  const uint gen = packed >> 16u;
+  if (gen == 0u || dgi >= kRtTexMirrorSlots || kRtGameTexSlots + dgi >= uint(rt_texmap.words.length())) return 0xFFFFFFFFu;
+  return rt_texmap.words[kRtGameTexSlots + dgi] == gen ? dgi : 0xFFFFFFFFu;
+}
+// This frame's DGI slot for a game texture number (0 = none in the table).
+uint MirrorPack(uint game_index) {
+  return game_index < kRtGameTexSlots && game_index < uint(rt_texmap.words.length()) ? rt_texmap.words[game_index] : 0u;
+}
+float g_mat_lod = 0.0;
+// The reflection cone's angular spread at this material hit (radians; RT Gems ch. 20 ray cone, set with g_mat_lod):
+// the footprint kernel of the sun highlight (GameSpecular, Dec 12 2026).
+float g_mat_cone_spread = 0.0;
+uint g_mat_texture_limit = 0u;
+
+// Dec 11 2026 (materials flicker): a material read outside the bounds, counted by where the instance's material came
+// from (its material row .w: 1 its draw, 2 confirmed, 3 same set, 4 trusted, 5 alt; words 428 + source).
+// Dec 12 2026 (final test: the "unknown" source dominated, 38,000-61,000 per 5 s): a texture number "none" (no
+// texture: e.g. a see-through leaf entry, which has no material row) is counted apart, in word 435 (source 7, unused).
+void MatOobBySource(int instance, bool no_texture) {
+  const uint mrow = GiHeaderBase() + kRtFirstInstanceRow + rt_jobs.capacity + uint(instance);
+  const uint source = no_texture ? 7u
+                                 : (mrow < uint(rt_jobs.entries.length()) ? min(rt_jobs.entries[mrow].w & 7u, 6u) : 0u);
+  atomicAdd(rt_memory_stats[kRtFrameStats + 428u + source], 1u);
+}
+
+// The base colour and the view-space normal (facing the ray) of the hit. False: no entry, or outside the bounds.
+bool MaterialSurface(int instance, uint primitive, vec2 bary, float t, vec3 R, out vec3 albedo, out vec3 n,
+                     out uint object) {
+  albedo = vec3(0.0);
+  n = vec3(0.0, 0.0, 1.0);
+  object = 0xFFFFFFFFu;
+  if (instance < 0 || uint(instance) >= rt_jobs.job_count) return false;
+  const uint base = rt_jobs.capacity + uint(instance) * 4u;
+  if (base + 3u >= uint(rt_jobs.entries.length())) return false;
+  const uvec4 a = rt_jobs.entries[base];
+  const uvec4 b = rt_jobs.entries[base + 1u];
+  const uvec4 c = rt_jobs.entries[base + 2u];
+  const uvec4 d = rt_jobs.entries[base + 3u];
+  if ((c.w & 0x1000000u) == 0u) return false;
+  if ((c.w & 0x4000000u) != 0u) object = (c.w >> 8u) & 0xFFFFu;
+  atomicAdd(rt_memory_stats[kRtFrameStats + 328u], 1u);
+  const uint64_t triangle = packUint2x32(a.zw) + uint64_t(primitive) * uint64_t(12);
+  const uint i0 = LeafU32(triangle).v;
+  const uint i1 = LeafU32(triangle + uint64_t(4)).v;
+  const uint i2 = LeafU32(triangle + uint64_t(8)).v;
+  const uint top = max(i0, max(i1, i2));
+  if (b.x >= c.z || top >= c.x || top >= d.w) {
+    atomicAdd(rt_memory_stats[kRtFrameStats + 333u], 1u);
+    // Dec 9 2026: which one (words 340 material number, 341 UV vertex, 342 position vertex).
+    atomicAdd(rt_memory_stats[kRtFrameStats + (b.x >= c.z ? 340u : (top >= c.x ? 341u : 342u))], 1u);
+    MatOobBySource(instance, false);
+    return false;
+  }
+  const uint64_t uv_base = packUint2x32(a.xy);
+  const uint format = (b.z >> 4u) & 15u;
+  const float w0 = 1.0 - bary.x - bary.y;
+  const vec2 tuv0 = LeafUv(uv_base, b.y, format, i0);
+  const vec2 tuv1 = LeafUv(uv_base, b.y, format, i1);
+  const vec2 tuv2 = LeafUv(uv_base, b.y, format, i2);
+  vec2 uv = tuv0 * w0 + tuv1 * bary.x + tuv2 * bary.y;
+  if ((c.w & 0x2000000u) != 0u) uv.y = -uv.y;
+  g_mat_uv_raw = uv;
+  g_mat_uv_tiling = 1.0;
+  g_mat_material = b.x;
+  g_mat_texture_limit = c.y;
+  // Dec 10 2026: the base colour UV's tiling (the instance's material row after the glass normal rows; z 1 = valid).
+  {
+    const uint mrow = GiHeaderBase() + kRtFirstInstanceRow + rt_jobs.capacity + uint(instance);
+    if (mrow < uint(rt_jobs.entries.length())) {
+      const uvec4 m = rt_jobs.entries[mrow];
+      if (m.z == 1u) {
+        uv *= uintBitsToFloat(m.xy);
+        g_mat_uv_tiling = abs(uintBitsToFloat(m.x) * uintBitsToFloat(m.y));
+      }
+    }
+  }
+  const uint word = c.w & 255u;
+  // Roadmap S2 'own the bytes' (Dec 11 2026, materials flicker: a mesh's cached material number re-read in a set the
+  // game had rewritten in place gave up to millions of out-of-bounds reads per 5 s). The material row's .w holds the
+  // source (bits 0-2: 1 its draw, 2 confirmed, 3 same set, 4 trusted, 5 alt) and the mesh's cache slot (bits 8-31).
+  // A fresh source stores the texture number it reads; a reused one (3, 4) takes the stored number when it was stored
+  // for the same material number and word, instead of reading the game's material buffer. Header row 266 w = 1: on.
+  uint cache_at = 0u;
+  bool cache_fresh = false;
+  uint texture_index = 0xFFFFFFFFu;
+  // DGI's own texture array (item 23, Dec 12 2026): with the fill's table valid, this frame's own material (sources 1, 2)
+  // reads the game's texture number as before and stores the DGI slot it stands for; a remembered material (sources
+  // 3-5: its number may name another texture now) is read only through the mesh's stored DGI slot, while that slot is
+  // live (the texture is still in the game's array). No stored slot, or the texture gone: no material at this hit.
+  uint mirror_slot = 0xFFFFFFFFu;
+  g_mat_mirror = (rt_jobs.entries[GiHeaderBase() + 266u].w & 16u) != 0u;
+  g_mat_reused = false;
+  g_mat_fresh = false;
+  g_mat_cache_at = 0u;
+  if (g_mat_mirror) {
+    const uint mrow = GiHeaderBase() + kRtFirstInstanceRow + rt_jobs.capacity + uint(instance);
+    const uint row_w = mrow < uint(rt_jobs.entries.length()) ? rt_jobs.entries[mrow].w : 0u;
+    const uint source = row_w & 7u;
+    const uint slot = row_w >> 8u;
+    const uint at = (slot != 0u && slot < kRtMeshTexSlots) ? kRtFrameStats + kRtFrameStatsWords + kRtProbeWords + slot * 8u : 0u;
+    g_mat_cache_at = at;
+    // Dec 13 2026 (the author's Eden Club plays: steadily ~60 % of entries unshaded, texture mirror "dropped" in the
+    // millions, bound set nearly always the last present's): sources 3 (same set) and 5 (alt) are materials taken under
+    // the very set this trace binds, so they are read from it like this frame's own draws (fresh: through this fill's
+    // translation table) and refresh the mesh's cache; only 4 (trusted: verified under another set) needs the cache.
+    // Row 266 w bit 32 ("mirrordirect=0": as before, 3-5 only through the cache).
+    const bool direct_bound = (rt_jobs.entries[GiHeaderBase() + 266u].w & 32u) != 0u;
+    if (source >= 3u && source <= 5u && !(direct_bound && source != 4u)) {
+      g_mat_reused = true;
+      // Dec 13 2026: a material-number check (word 7 = b.x, RT code skim bug 6) was tried and REMOVED the same night:
+      // the game renumbers its materials with every set, so the number a remembered entry carries rarely equals the one
+      // the fresh draw stored; "dropped" went from ~0.1 M to 24-112 M per 5 s (the author's 02:14 play).
+      const bool cache_hit = at != 0u && rt_memory_stats[at] == slot && rt_memory_stats[at + 1u] == word;
+      if (cache_hit) {
+        mirror_slot = MirrorLiveSlot(rt_memory_stats[at + 2u]);
+      }
+      if (mirror_slot == 0xFFFFFFFFu) {
+        atomicAdd(rt_memory_stats[kRtFrameStats + 716u], 1u);  // word 716: a remembered material whose texture is gone
+        // Dec 13 2026: why (words 718-723): no cache entry for this word / the DGI slot is free (its view destroyed or
+        // evicted) / reassigned to another view / still held but not live for 2, 3 or 4+ frames (texmap bit 30 + age).
+        uint why = 718u;
+        if (!cache_hit) {
+          // Dec 13 2026 (material record design): why there was no entry (words 724-726): the mesh has no cache slot /
+          // its entry was never written (no fresh hit stored one) / it holds another texture word (another material of
+          // the same mesh wrote it last). Word 718 stays the total.
+          const uint sub = at == 0u ? 724u : (rt_memory_stats[at] != slot ? 725u : 726u);
+          atomicAdd(rt_memory_stats[kRtFrameStats + sub], 1u);
+        }
+        if (cache_hit) {
+          const uint packed = rt_memory_stats[at + 2u];
+          const uint dgi = packed & 0xFFFFu;
+          const uint gen = packed >> 16u;
+          const uint tw = dgi < kRtTexMirrorSlots && kRtGameTexSlots + dgi < uint(rt_texmap.words.length())
+                              ? rt_texmap.words[kRtGameTexSlots + dgi] : 0u;
+          if (tw == 0u) {
+            why = 719u;
+          } else if ((tw & 0xFFFFu) != gen) {
+            why = 720u;
+          } else if ((tw & 0x40000000u) != 0u) {
+            const uint age = (tw >> 24u) & 15u;
+            why = age <= 2u ? 721u : (age == 3u ? 722u : 723u);
+          }
+        }
+        atomicAdd(rt_memory_stats[kRtFrameStats + why], 1u);
+        return false;
+      }
+      atomicAdd(rt_memory_stats[kRtFrameStats + 715u], 1u);  // word 715: a remembered material read through DGI's array
+    } else if (source >= 1u && source <= 5u) {
+      g_mat_fresh = at != 0u;
+    }
+  }
+  if (!g_mat_mirror) {
+    const uint mrow = GiHeaderBase() + kRtFirstInstanceRow + rt_jobs.capacity + uint(instance);
+    const uint row_w = mrow < uint(rt_jobs.entries.length()) ? rt_jobs.entries[mrow].w : 0u;
+    const uint source = row_w & 7u;
+    const uint slot = row_w >> 8u;
+    if ((rt_jobs.entries[GiHeaderBase() + 266u].w & 1u) != 0u && slot != 0u && slot < kRtMeshTexSlots) {
+      cache_at = kRtFrameStats + kRtFrameStatsWords + kRtProbeWords + slot * 8u;
+      if (source == 3u || source == 4u) {
+        if (rt_memory_stats[cache_at] == slot && rt_memory_stats[cache_at + 1u] == b.x
+            && rt_memory_stats[cache_at + 2u] == word) {
+          texture_index = rt_memory_stats[cache_at + 3u];
+          atomicAdd(rt_memory_stats[kRtFrameStats + 427u], 1u);  // word 427: hits that took the cached number
+        }
+      } else if (source == 1u || source == 2u) {
+        cache_fresh = true;
+      }
+    }
+  }
+  if (mirror_slot == 0xFFFFFFFFu && texture_index == 0xFFFFFFFFu
+      && word >= uint(LeafMaterials[nonuniformEXT(b.x)].words.length())) {
+    atomicAdd(rt_memory_stats[kRtFrameStats + 333u], 1u);
+    atomicAdd(rt_memory_stats[kRtFrameStats + 343u], 1u);  // the material's word past its buffer
+    uint source = 0u;  // the material's source (row .w: 1 its draw, 2 its mesh's)
+    {
+      const uint mrow = GiHeaderBase() + kRtFirstInstanceRow + rt_jobs.capacity + uint(instance);
+      if (mrow < uint(rt_jobs.entries.length())) source = rt_jobs.entries[mrow].w & 7u;
+    }
+    MatOobBySource(instance, false);
+    {
+    }
+    rt_memory_stats[kRtFrameStats + 359u] = (uint(instance) + 1u) | (source << 24u);  // Dec 10 2026: which (log)
+    rt_memory_stats[kRtFrameStats + 360u] = b.x;
+    rt_memory_stats[kRtFrameStats + 361u] = word;
+    rt_memory_stats[kRtFrameStats + 362u] = uint(LeafMaterials[nonuniformEXT(b.x)].words.length());
+    return false;
+  }
+  if (mirror_slot == 0xFFFFFFFFu && texture_index == 0xFFFFFFFFu) {
+    texture_index = LeafMaterials[nonuniformEXT(b.x)].words[word];
+    if (cache_fresh && texture_index < c.y) {  // only a number this frame's own draw vouches for, inside the array
+      rt_memory_stats[cache_at] = 0u;          // (slot written last: a reader never sees a half-written entry as valid)
+      rt_memory_stats[cache_at + 1u] = b.x;
+      rt_memory_stats[cache_at + 2u] = word;
+      rt_memory_stats[cache_at + 3u] = texture_index;
+      memoryBarrierBuffer();
+      rt_memory_stats[cache_at] = uint(cache_at - (kRtFrameStats + kRtFrameStatsWords + kRtProbeWords)) / 8u;
+    }
+  }
+  if (mirror_slot == 0xFFFFFFFFu && g_mat_fresh && texture_index < c.y) {
+    // This frame's own material: store the DGI slot its texture has (the marker written last, so a reader never takes
+    // a half-written entry; the roughness / metal words are reset and filled by BrdfChannel).
+    const uint packed = MirrorPack(texture_index);
+    if (packed != 0u) {
+      const uint at = g_mat_cache_at;
+      const uint marker = uint(at - (kRtFrameStats + kRtFrameStatsWords + kRtProbeWords)) / 8u;
+      // Dec 13 2026 (RT code skim, bug 6): rewritten only when it changes. Rewriting the same values every frame
+      // cleared the marker and the roughness / metal words in between, so a remembered copy of the mesh read in the
+      // same dispatch could find them empty (per-pixel drop-outs).
+      if (rt_memory_stats[at] != marker || rt_memory_stats[at + 1u] != word || rt_memory_stats[at + 2u] != packed) {
+        rt_memory_stats[at] = 0u;
+        rt_memory_stats[at + 1u] = word;
+        rt_memory_stats[at + 2u] = packed;
+        rt_memory_stats[at + 3u] = 0xFFFFFFFFu;
+        rt_memory_stats[at + 5u] = 0xFFFFFFFFu;
+        memoryBarrierBuffer();
+        rt_memory_stats[at] = marker;
+      }
+      atomicAdd(rt_memory_stats[kRtFrameStats + 714u], 1u);  // word 714: this frame's material stored as a DGI slot
+    } else {
+      atomicAdd(rt_memory_stats[kRtFrameStats + 717u], 1u);  // word 717: its texture has no DGI slot (table)
+    }
+  }
+  if (mirror_slot == 0xFFFFFFFFu && texture_index >= c.y) {
+    atomicAdd(rt_memory_stats[kRtFrameStats + 333u], 1u);
+    atomicAdd(rt_memory_stats[kRtFrameStats + 344u], 1u);  // a texture number past the array (or "none")
+    MatOobBySource(instance, texture_index == 0xFFFFFFFFu);
+    return false;
+  }
+  // Ray cone (RT research Q2; Akenine-Moller et al., RT Gems ch. 20, simplified): the reflected cone's width at the hit
+  // = distance x (the pixel's angle + the lobe's spread from the reflector's roughness). A rough floor's reflection is
+  // blurred anyway: reading the texture's sharp level there only adds noise the filter shows as a slow boil (frozen
+  // capture Dec 8: 0.051 % flickering with materials vs 0.016 % without). Texel size taken as 2 mm (the game's typical
+  // density; the GPU clamps to the texture's own last level).
+  const float alpha = g_rt_roughness * g_rt_roughness;
+  const float spread = 0.0015 + 1.5 * alpha;
+  g_mat_cone_spread = spread;
+  const float footprint = (length(g_rt_p0) * 0.0015 + t * spread);
+  // The triangle's normal, through the instance's view-space transform (rows written by the instance pass).
+  const uint64_t positions = packUint2x32(d.xy);
+  const vec3 p0 = MatPosition(positions, d.z, i0);
+  const vec3 p1 = MatPosition(positions, d.z, i1);
+  const vec3 p2 = MatPosition(positions, d.z, i2);
+  const mat3 m = transpose(mat3(rt_instances[instance].row0.xyz, rt_instances[instance].row1.xyz,
+                                rt_instances[instance].row2.xyz));
+  vec3 e = cross(m * (p1 - p0), m * (p2 - p0));
+  float lod = clamp(log2(max(footprint / 0.002, 1.0)), 0.0, 12.0);
+  // Dec 13 2026 (full ray cone, test word "raycone=1", row 266 w bit 128; ChatGPT / RT Gems ch. 20, "Texture Level of
+  // Detail Strategies for Real-Time Ray Tracing"): the level from this texture's own density on this triangle
+  // (0.5 log2(texel area / world area): UV area x texture size, after the UV tiling) and the cone's width over the
+  // cosine of the hit (grazing hits read a coarser level), instead of a fixed 2 mm texel.
+  if ((rt_jobs.entries[GiHeaderBase() + 266u].w & 128u) != 0u) {
+    const ivec2 tex_size = mirror_slot != 0xFFFFFFFFu ? textureSize(RtTexMirror[nonuniformEXT(mirror_slot)], 0)
+                                                     : textureSize(LeafTextures[nonuniformEXT(texture_index)], 0);
+    const vec2 duv1 = tuv1 - tuv0;
+    const vec2 duv2 = tuv2 - tuv0;
+    const float uv_area = abs(duv1.x * duv2.y - duv1.y * duv2.x) * g_mat_uv_tiling * float(tex_size.x)
+                          * float(tex_size.y);
+    const float world_area = length(e);  // twice the area; the same factor as the UV cross product
+    const float cos_hit = max(abs(dot(normalize(e), normalize(R))), 0.02);
+    if (uv_area > 0.0 && world_area > 0.0 && !isnan(uv_area) && !isinf(uv_area)) {
+      lod = clamp(0.5 * log2(uv_area / world_area) + log2(max(footprint, 1.0e-6) / cos_hit), 0.0, 14.0);
+      atomicAdd(rt_memory_stats[kRtFrameStats + 731u], 1u);  // word 731: hits that took the full cone's level
+    }
+  }
+  albedo = clamp((mirror_slot != 0xFFFFFFFFu ? textureLod(RtTexMirror[nonuniformEXT(mirror_slot)], uv, lod)
+                                              : textureLod(LeafTextures[nonuniformEXT(texture_index)], uv, lod)).rgb,
+                 vec3(0.0), vec3(1.0));
+  g_mat_lod = lod;
+  if (!(dot(e, e) > 1.0e-20) || any(isnan(e)) || any(isnan(albedo))) return false;
+  n = normalize(e);
+  if (dot(n, R) > 0.0) n = -n;
+  return true;
+}
+
+// RT step 2b (Dec 10 2026, RtPocBrdf, Off by default): the hit's roughness and metal from the same material textures
+// the game's own pixel shader reads (the instance's BRDF row after the material rows: x = roughness bits | metal bits
+// << 16 (bit 0 valid, 1-2 channel, 3 inverted, 4 fixed value, 8-15 the texture word or the value x 255), y / z = their UV scales as halves, w = 0 off,
+// 1 shaded, 2 / 3 roughness / metal shown as grey). After a MaterialSurface that returned true. False: no row.
+float BrdfChannel(uint bits, uint scale_bits, uint affine_bits, uint channel, out bool ok) {
+  ok = false;
+  if ((bits & 1u) == 0u) return 0.0;
+  const uint word = (bits >> 8u) & 255u;
+  if ((bits & 16u) != 0u) {  // a fixed value (the game's shader uses a constant): bits 8-15 = value x 255
+    ok = true;
+    return float(word) / 255.0;
+  }
+  // DGI's own texture array (item 23, Dec 12 2026): channel 0 roughness, 1 metal; their DGI slots in the mesh's cache
+  // entry at words 3-4 / 5-6 (word, DGI slot). A remembered material reads only those.
+  const uint at = g_mat_cache_at;
+  uint mirror_slot = 0xFFFFFFFFu;
+  uint index = 0xFFFFFFFFu;
+  if (g_mat_mirror && g_mat_reused) {
+    if (at == 0u || rt_memory_stats[at + 3u + 2u * channel] != word) return 0.0;
+    mirror_slot = MirrorLiveSlot(rt_memory_stats[at + 4u + 2u * channel]);
+    if (mirror_slot == 0xFFFFFFFFu) return 0.0;
+  } else {
+    if (word >= uint(LeafMaterials[nonuniformEXT(g_mat_material)].words.length())) return 0.0;
+    index = LeafMaterials[nonuniformEXT(g_mat_material)].words[word];
+    if (index >= g_mat_texture_limit) return 0.0;
+    if (g_mat_mirror && g_mat_fresh && at != 0u) {
+      const uint packed = MirrorPack(index);
+      if (packed != 0u) {
+        rt_memory_stats[at + 4u + 2u * channel] = packed;  // the slot first: a reader matches the word last written
+        memoryBarrierBuffer();
+        rt_memory_stats[at + 3u + 2u * channel] = word;
+      }
+    }
+  }
+  const vec2 uv = g_mat_uv_raw * unpackHalf2x16(scale_bits);
+  const vec4 t = mirror_slot != 0xFFFFFFFFu ? textureLod(RtTexMirror[nonuniformEXT(mirror_slot)], uv, g_mat_lod)
+                                            : textureLod(LeafTextures[nonuniformEXT(index)], uv, g_mat_lod);
+  float v = clamp(t[(bits >> 1u) & 3u], 0.0, 1.0);
+  if ((bits & 8u) != 0u) v = 1.0 - v;
+  // Dec 10 2026: the game's constant tweak of the read (scale, bias as halves; 0 = none), e.g. tex x 0.51 + 0.45.
+  if (affine_bits != 0u) {
+    const vec2 sb = unpackHalf2x16(affine_bits);
+    v = clamp(v * sb.x + sb.y, 0.0, 1.0);
+  }
+  ok = !isnan(v);
+  return ok ? v : 0.0;
+}
+
+bool MaterialBrdf(int instance, out float roughness, out float metal, out uint mode) {
+  roughness = 1.0;
+  metal = 0.0;
+  mode = 0u;
+  const uint row = GiHeaderBase() + kRtFirstInstanceRow + 2u * rt_jobs.capacity + uint(instance);
+  if (instance < 0 || row >= uint(rt_jobs.entries.length())) return false;
+  const uvec4 m = rt_jobs.entries[row];
+  if (m.w == 0u || m.x == 0u) return false;
+  bool rough_ok = false;
+  bool metal_ok = false;
+  uvec2 affine = uvec2(0u);  // the second row (after the BRDF rows): x roughness, y metal tweaks; z 1 = used
+  {
+    const uint row2 = row + rt_jobs.capacity;
+    if (row2 < uint(rt_jobs.entries.length())) {
+      const uvec4 m2 = rt_jobs.entries[row2];
+      if (m2.z == 1u) affine = m2.xy;
+    }
+  }
+  const float r = BrdfChannel(m.x & 0xFFFFu, m.y, affine.x, 0u, rough_ok);
+  const float k = BrdfChannel(m.x >> 16u, m.z, affine.y, 1u, metal_ok);
+  if (!rough_ok && !metal_ok) return false;
+  if (rough_ok) roughness = r;
+  if (metal_ok) metal = k;
+  mode = m.w;
+  return true;
+}
+
+// The game's BRDF (RT research "BRDF"): alpha = (0.1 + 0.9 r)^3, GGX + Schlick-GGX (k = alpha / 2) + Schlick Fresnel,
+// F0 = mix(0.04, albedo, metal). Returns the specular factor D G F / (4 n.l n.v) (times n.l x light outside).
+// Dec 12 2026 (band-aid item 36, notes\Workflow\Band-aids.md): the highlight's width from two published rules instead
+// of the old floor (alpha >= 0.08) and firefly cap (at most 4x the sun's diffuse light, at the call):
+// - the sun is a disk, not a point: alpha' = alpha + sourceRadius / (3 distance) with the sun's angular radius
+//   (0.00465 rad) for sourceRadius / distance, and the energy normalisation (alpha / alpha')^2 on D (Karis, "Real
+//   Shading in Unreal Engine 4", SIGGRAPH 2013, sphere lights);
+// - one reflection ray per pixel sees this hit through a cone (cone_spread, radians): the highlight is filtered over
+//   it, alpha^2 += (cone_spread / 2)^2 / 2 with the kernel at most 0.18 (geometric specular antialiasing: Kaplanyan et
+//   al. 2016, Tokuyoshi & Kaplanyan 2019).
+// old_caps (test builds' "shinecaps=1", row 266 w bit 4): the floor and the cap as before, for an A/B.
+const float kSunAngularRadius = 0.00465;
+vec3 GameSpecular(vec3 n, vec3 v, vec3 l, float roughness, vec3 f0, float cone_spread, bool old_caps) {
+  float a = pow(0.1 + 0.9 * roughness, 3.0);
+  float normalization = 1.0;
+  if (old_caps) {
+    a = max(a, 0.08);
+  } else {
+    const float a_sun = min(a + kSunAngularRadius / 3.0, 1.0);
+    normalization = (a / a_sun) * (a / a_sun);
+    const float kernel = min(0.5 * (0.5 * cone_spread) * (0.5 * cone_spread), 0.18);
+    a = sqrt(min(a_sun * a_sun + kernel, 1.0));
+  }
+  const vec3 h = normalize(v + l);
+  const float ndl = max(dot(n, l), 1.0e-4);
+  const float ndv = max(dot(n, v), 1.0e-4);
+  const float ndh = max(dot(n, h), 0.0);
+  const float a2 = a * a;
+  const float d0 = ndh * ndh * (a2 - 1.0) + 1.0;
+  const float D = a2 / (3.14159265 * d0 * d0) * normalization;
+  const float kg = a * 0.5;
+  const float G = (ndl / (ndl * (1.0 - kg) + kg)) * (ndv / (ndv * (1.0 - kg) + kg));
+  const vec3 F = f0 + (1.0 - f0) * pow(1.0 - max(dot(v, h), 0.0), 5.0);
+  return D * G * F / (4.0 * ndl * ndv);
+}
+
+// Ambient specular (Karis' analytic environment BRDF, mobile approximation): the reflected share of the ambient.
+vec3 EnvBrdfApprox(vec3 f0, float roughness, float ndv) {
+  const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+  const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
+  const vec4 r = roughness * c0 + c1;
+  const float a004 = min(r.x * r.x, exp2(-9.28 * ndv)) * r.x + r.y;
+  const vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
+  return f0 * ab.x + ab.y;
+}
+
+// The light at a hit point (view space) with normal n, before the albedo: sun (unscaled, k = 1) and ambient apart.
+// ---- Lamps at hits (Dec 10 2026; RtPocLampHits, Off by default; rebuild plan / RT roadmap step 3) -----------------
+// The game's own lamps light the hits our materials shade (off-screen interiors were lit by the sun and the baked GI
+// only). Both light arrays are read by address (header row 4: S_LIGHT_ARRAY1 = xy, z bit 1 = lamps on; row 264:
+// S_LIGHT_ARRAY0 = xy, z 1; they are two buffers), in this frame's view space (the hits' space). The maths follow the
+// game's own shader source (old-game-files\glsl: computeLightAttenuation, ComputeLightAttenuation, UnpackDiffuseSpecular,
+// EarlyCullLight): S_LIGHT0 (stride 112) +64 position, +80 direction / +92 attenuation power, +96 type (2 point, 3 spot,
+// 4 projector, 1 sun), +104 scene zone bits, +108 spot outer cosine; S_LIGHT1 (stride 128) +0 colour halves (r, g | b,
+// diffuse intensity), +92 point near clip distance, +104 / +108 spot near clip plane (halves), +116 1 / radius, +120
+// spot inner cosine. Projector lamps (type 4, Dec 10 night): S_LIGHT0 +0 view -> light space (column-major mat4, its
+// last row cleared), +76 near plane scale, +108 CU translate; S_LIGHT1 +64 projected scale / offset, +92 penumbra
+// (halves), +120 CU scale (ComputeProjectorLsShadedPosition and computeLightAttenuation case 4 of the game's source).
+// Each workgroup first lists the lit point and spot lamps (512 entries scanned once per 64 pixels, in shared memory);
+// each hit then loops that list with the game's zone, radius, cone and clip-plane culls, and a shadow ray for up to
+// kLampShadowRays lamps (more contribute nothing: no light through walls).
+const uint kLampListMax = 64u;
+const uint kLampShadowRays = 4u;
+shared uint s_lamp_count;
+shared uint s_lamp_list[kLampListMax];
+// Dec 10 2026 (speed: the park lost ~15 % with lamps on): the culling data of each listed lamp, so most lamps are
+// rejected without reading the game's arrays again: view position + 1 / radius, and (type, scene zone bits).
+shared vec4 s_lamp_pos[kLampListMax];
+shared uvec2 s_lamp_info[kLampListMax];
+// Dec 10 2026: a frame has ~185 usable lamps (the Eden Club), more than the list holds; the list keeps the 64 nearest
+// the camera (distance to each lamp's reach sphere), not the first found. Candidates: (key bits, lamp number).
+const uint kLampCandidateMax = 256u;
+shared uint s_lamp_cand_count;
+shared uvec2 s_lamp_cand[kLampCandidateMax];
+bool g_lamps_ready = false;  // set by LampPrefilter (shaders without it, e.g. RT GI, get no lamps)
+
+bool LampAddresses(out uint64_t light1, out uint64_t light0) {
+  light1 = uint64_t(0);
+  light0 = uint64_t(0);
+  const uint sb = GiHeaderBase() + 4u;
+  if (sb >= uint(rt_jobs.entries.length())) return false;
+  const uvec4 row = rt_jobs.entries[sb];
+  if ((row.z & 3u) != 3u) return false;
+  const uint ab = GiHeaderBase() + 264u;  // S_LIGHT_ARRAY0's own address (its own buffer)
+  if (ab >= uint(rt_jobs.entries.length())) return false;
+  const uvec4 row0 = rt_jobs.entries[ab];
+  if (row0.z != 1u) return false;
+  light1 = packUint2x32(row.xy);
+  light0 = packUint2x32(row0.xy);
+  return true;
+}
+
+float LampF(uint64_t at) { return uintBitsToFloat(LeafU32(at).v); }
+
+// At the top of main, in uniform control flow (the header row is the same for the whole dispatch).
+void LampPrefilter() {
+  if (gl_LocalInvocationIndex == 0u) {
+    s_lamp_count = 0u;
+    s_lamp_cand_count = 0u;
+  }
+  barrier();
+  uint64_t l1;
+  uint64_t l0;
+  if (LampAddresses(l1, l0)) {
+    for (uint i = gl_LocalInvocationIndex + 1u; i < 512u; i += 64u) {  // [0] = the sun
+      const uint type = LeafU32(l0 + uint64_t(i * 112u + 96u)).v;
+      if (type != 2u && type != 3u && type != 4u) continue;
+      atomicAdd(rt_memory_stats[kRtFrameStats + 354u], 1u);
+      const float inv_radius = LampF(l1 + uint64_t(i * 128u + 116u));
+      if (!(inv_radius > 0.0) || isinf(inv_radius)) continue;
+      const vec2 rg = unpackHalf2x16(LeafU32(l1 + uint64_t(i * 128u)).v);
+      const vec2 ba = unpackHalf2x16(LeafU32(l1 + uint64_t(i * 128u + 4u)).v);
+      if (!(max(rg.x, max(rg.y, ba.x)) * ba.y > 1.0e-5)) continue;
+      const uint64_t a0 = l0 + uint64_t(i * 112u);
+      const vec3 lp = vec3(LampF(a0 + uint64_t(64)), LampF(a0 + uint64_t(68)), LampF(a0 + uint64_t(72)));
+      const float key = max(length(lp) - 1.0 / inv_radius, 0.0);  // view space: the camera is at 0
+      if (isnan(key)) continue;
+      const uint c = atomicAdd(s_lamp_cand_count, 1u);
+      if (c < kLampCandidateMax) s_lamp_cand[c] = uvec2(floatBitsToUint(key), i);  // key >= 0: bits sort as floats
+    }
+  }
+  barrier();
+  // Rank every candidate (key, then lamp number); the 64 lowest go in the list at their rank.
+  const uint cands = min(s_lamp_cand_count, kLampCandidateMax);
+  for (uint c = gl_LocalInvocationIndex; c < cands; c += 64u) {
+    const uvec2 me = s_lamp_cand[c];
+    uint rank = 0u;
+    for (uint o = 0u; o < cands && rank < kLampListMax; ++o) {
+      const uvec2 other = s_lamp_cand[o];
+      if (other.x < me.x || (other.x == me.x && other.y < me.y)) ++rank;
+    }
+    if (rank < kLampListMax) {
+      const uint i = me.y;
+      const uint64_t a0 = l0 + uint64_t(i * 112u);
+      s_lamp_list[rank] = i;
+      s_lamp_pos[rank] = vec4(LampF(a0 + uint64_t(64)), LampF(a0 + uint64_t(68)), LampF(a0 + uint64_t(72)),
+                              LampF(l1 + uint64_t(i * 128u + 116u)));
+      s_lamp_info[rank] = uvec2(LeafU32(a0 + uint64_t(96)).v, LeafU32(a0 + uint64_t(104)).v);
+    }
+  }
+  if (gl_LocalInvocationIndex == 0u) s_lamp_count = min(cands, kLampListMax);
+  barrier();
+  if (gl_LocalInvocationIndex == 0u && LampAddresses(l1, l0)) {
+    atomicAdd(rt_memory_stats[kRtFrameStats + 353u], 1u);
+    atomicAdd(rt_memory_stats[kRtFrameStats + 355u], min(s_lamp_count, kLampListMax));
+  }
+  g_lamps_ready = true;
+}
+
+// The lamps' diffuse light at a hit (game units, pre-exposed like the baked GI; no 1/pi, as the game's materials).
+vec3 LampsAt(vec3 p, vec3 n, uint object) {
+  uint64_t l1;
+  uint64_t l0;
+  if (!g_lamps_ready || !LampAddresses(l1, l0)) return vec3(0.0);
+  const uint count = min(s_lamp_count, kLampListMax);
+  if (count == 0u) return vec3(0.0);
+  atomicAdd(rt_memory_stats[kRtFrameStats + 356u], 1u);
+  // The hit object's scene zone (the game: a lamp with zone bits lights only those zones).
+  uint zone_bits = 0u;
+  if (object != 0xFFFFFFFFu && GiOn() && !bool(RT_NO_GAME_GI)) {
+#if !RT_NO_GAME_GI
+    const uvec4 r3 = rt_jobs.entries[GiHeaderBase() + 3u];
+    if (object < r3.z && uint(GiObjects[nonuniformEXT(object)].words.length()) >= 76u) {
+      const uint zone = GiObjects[nonuniformEXT(object)].words[68];
+      if (zone < 32u) zone_bits = 1u << zone;
+    }
+#endif
+  }
+  vec3 sum = vec3(0.0);
+  uint shadow_rays = 0u;
+  for (uint k = 0u; k < count; ++k) {
+    const uint i = s_lamp_list[k];
+    const uint64_t a0 = l0 + uint64_t(i * 112u);
+    const uint64_t a1 = l1 + uint64_t(i * 128u);
+    const uint bits = s_lamp_info[k].y;
+    if (zone_bits != 0u && bits != 0u && (zone_bits & bits) == 0u) continue;
+    const vec3 lp = s_lamp_pos[k].xyz;
+    const uint type = s_lamp_info[k].x;
+    vec3 L = lp - p;
+    float dist = length(L);
+    if (!(dist > 1.0e-4)) continue;
+    // Cheap reject before any read of the game's arrays: beyond the lamp's radius (projectors: their distance along the
+    // light is shorter than this, so this keeps every projector that can still light the hit).
+    if (type != 4u && !(dist * s_lamp_pos[k].w < 1.0)) continue;
+    L /= dist;
+    float shadow_length = dist;
+    float projector = 1.0;
+    if (type == 4u) {
+      // Projector: the light comes along its direction; distance along it; light-space box, clip plane, penumbra.
+      const vec3 dir = vec3(LampF(a0 + uint64_t(80)), LampF(a0 + uint64_t(84)), LampF(a0 + uint64_t(88)));
+      dist = dot(lp - p, dir);
+      if (!(dist > 1.0e-4)) continue;
+      L = dir;
+      shadow_length = length(lp - p);
+      mat4 m;
+      for (int c = 0; c < 4; ++c) {
+        for (int r = 0; r < 4; ++r) m[c][r] = LampF(a0 + uint64_t(c * 16 + r * 4));
+      }
+      m[0][3] = 0.0;
+      m[1][3] = 0.0;
+      m[2][3] = 0.0;
+      m[3][3] = 1.0;
+      vec3 ls = (m * vec4(p, 1.0)).xyz;
+      const vec4 scale = vec4(LampF(a1 + uint64_t(64)), LampF(a1 + uint64_t(68)), LampF(a1 + uint64_t(72)),
+                              LampF(a1 + uint64_t(76)));
+      ls.xy = ((ls.xy - 0.5) / 0.5 + scale.zw) * scale.xy * 0.5 + 0.5;
+      ls.z = (ls.z + LampF(a0 + uint64_t(108))) * LampF(a1 + uint64_t(120)) * LampF(a0 + uint64_t(76));
+      if (any(greaterThan(floatBitsToUint(ls), uvec3(0x3F800000u)))) continue;  // outside 0..1 (negatives too)
+      const vec4 plane = vec4(unpackHalf2x16(LeafU32(a1 + uint64_t(104)).v), unpackHalf2x16(LeafU32(a1 + uint64_t(108)).v));
+      if (dot(plane, vec4(ls, 1.0)) >= 0.0) continue;
+      const vec2 penumbra = unpackHalf2x16(LeafU32(a1 + uint64_t(92)).v);
+      const vec2 off = abs(ls.xy - vec2(0.5));
+      if (off.x > penumbra.x || off.y > penumbra.y) {
+        const vec2 v = smoothstep(vec2(0.5), penumbra, off);
+        projector = v.x * v.y;
+        if (!(projector > 0.0)) continue;
+      }
+    }
+    const float ndl = dot(n, L);
+    if (!(ndl > 0.0)) continue;
+    const float inv_radius = s_lamp_pos[k].w;
+    const float rr = dist * inv_radius;
+    if (!(rr < 1.0)) continue;
+    const float power = LampF(a0 + uint64_t(92));
+    const float radius_term = clamp(1.0 - rr * rr * rr * rr, 0.0, 1.0);
+    float attenuation = radius_term * radius_term * pow(max(dist, 0.01), -power) * projector;
+    if (type == 4u) {
+      // (culled above)
+    } else if (type == 2u) {
+      if (dist < LampF(a1 + uint64_t(92))) continue;  // the point lamp's near clip distance
+    } else {
+      const vec3 dir = vec3(LampF(a0 + uint64_t(80)), LampF(a0 + uint64_t(84)), LampF(a0 + uint64_t(88)));
+      const float cone = smoothstep(LampF(a0 + uint64_t(108)), LampF(a1 + uint64_t(120)), dot(L, dir));
+      if (!(cone > 0.0)) continue;
+      const vec4 plane = vec4(unpackHalf2x16(LeafU32(a1 + uint64_t(104)).v), unpackHalf2x16(LeafU32(a1 + uint64_t(108)).v));
+      if (dot(plane, vec4(p, 1.0)) >= 0.0) continue;
+      attenuation *= cone;
+    }
+    const vec2 rg = unpackHalf2x16(LeafU32(a1).v);
+    const vec2 ba = unpackHalf2x16(LeafU32(a1 + uint64_t(4)).v);
+    const vec3 c = vec3(rg, ba.x) * (ba.y * attenuation * ndl);
+    if (!(max(c.r, max(c.g, c.b)) > 1.0e-4) || any(isnan(c)) || any(isinf(c))) continue;
+    if (shadow_rays >= kLampShadowRays) continue;
+    ++shadow_rays;
+    rayQueryEXT shadow;
+    rayQueryInitializeEXT(shadow, RtScene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0xB0u,
+                          p + n * 0.03, 0.01, L, max(shadow_length - 0.05, 0.02));
+    while (rayQueryProceedEXT(shadow)) {
+    }
+    if (rayQueryGetIntersectionTypeEXT(shadow, true) != gl_RayQueryCommittedIntersectionNoneEXT) continue;
+    sum += c;
+    atomicAdd(rt_memory_stats[kRtFrameStats + 358u], 1u);
+  }
+  if (any(greaterThan(sum, vec3(0.0)))) atomicAdd(rt_memory_stats[kRtFrameStats + 357u], 1u);
+  return sum;
+}
+
+bool g_mat_no_shadow = false;  // test builds' "matpart=4": the sun at material hits without its shadow ray
+void MaterialLight(vec3 p, vec3 n, uint object, out vec3 sun, out vec3 ambient, out float lit) {
+  sun = vec3(0.0);
+  ambient = vec3(0.0);
+  lit = 0.0;
+  // Ambient: the game's own baked GI at the hit (as its materials light diffuse), else the learned sky / distance map.
+  bool gi_found = false;
+  if (object != 0xFFFFFFFFu) ambient = GameGiAt(p, n, object, gi_found);
+  if (gi_found) {
+    atomicAdd(rt_memory_stats[kRtFrameStats + 335u], 1u);
+  } else {
+    const vec3 n_world = normalize(mat3(sp.inv_view) * n);
+    DistanceMapFind(n_world, ambient);
+  }
+  const vec4 sun_dir = sp.view[0];
+  if (sun_dir.w < 0.5) return;  // no sun (indoors, night)
+  const float ndl = dot(n, sun_dir.xyz);
+  if (!(ndl > 0.0)) return;
+  rayQueryEXT shadow;
+  // Dec 10 2026 (the author: "no sun" stops the reflection flicker; the probe: sunlit <-> shadow flips up to 22 % while the
+  // camera moves): the sun's occluders include the objects the game draws into its sun shadow maps (mask 0x04, held
+  // after they leave view), the very set that casts the game's sun shadows. Without them an object leaving the camera
+  // view stopped shadowing the reflected points behind it. Test builds' "sunmask=0" (header row 266 x = 1): as before.
+  const uint sun_mask = rt_jobs.entries[GiHeaderBase() + 266u].x == 1u ? 0xB0u : 0xB4u;
+  // Dec 11 2026 (rebuild Phase 3, test builds' "sunsoft", header row 267): the game's own shadow softness. Its sun
+  // shadow is an 8-tap Poisson filter (FilterShadow_Poisson_8TAPS) of _vfCascadeParams[cascade].y texels around the
+  // point; the ray-traced equivalent moves the ray's start across a disc of that width (in metres, per cascade, chosen
+  // by the hit's view depth as ComputeCascadedShadowSplit does). The disc point is fixed per pixel (like the game's
+  // per-pixel Poisson rotation), so it adds no frame-to-frame change. Row 267 all zero: a plain ray (as before).
+  vec3 shadow_origin = p + n * 0.03;
+  {
+    const uvec4 soft = rt_jobs.entries[GiHeaderBase() + 267u];
+    if (soft.z != 0u || soft.w != 0u) {
+      const vec2 s12 = unpackHalf2x16(soft.x);
+      const vec2 s34 = unpackHalf2x16(soft.y);
+      const vec2 r01 = unpackHalf2x16(soft.z);
+      const vec2 r23 = unpackHalf2x16(soft.w);
+      const float depth = -p.z;
+      const int cascade = int(depth > s12.x) + int(depth > s12.y) + int(depth > s34.x);
+      const float radius = cascade == 0 ? r01.x : (cascade == 1 ? r01.y : (cascade == 2 ? r23.x : r23.y));
+      if (radius > 0.0 && radius < 2.0) {
+        const vec3 t = normalize(abs(sun_dir.y) < 0.9 ? cross(sun_dir.xyz, vec3(0.0, 1.0, 0.0))
+                                                      : cross(sun_dir.xyz, vec3(1.0, 0.0, 0.0)));
+        const vec3 b = cross(sun_dir.xyz, t);
+        const uint h = MemoryHash(uint(g_spec_pix.x) | (uint(g_spec_pix.y) << 16u));
+        const float angle = float(h & 0xFFFFu) * (6.2831853 / 65536.0);
+        const float r = radius * sqrt(float(h >> 16u) * (1.0 / 65536.0));
+        shadow_origin += (t * cos(angle) + b * sin(angle)) * r;
+      }
+    }
+  }
+  rayQueryInitializeEXT(shadow, RtScene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, sun_mask,
+                        shadow_origin, 0.01, sun_dir.xyz, g_mat_no_shadow ? 0.02 : 100.0);  // 100 m: beyond, the cascades end anyway
+  while (rayQueryProceedEXT(shadow)) {
+  }
+  if (rayQueryGetIntersectionTypeEXT(shadow, true) != gl_RayQueryCommittedIntersectionNoneEXT) return;
+  lit = ndl;
+  // The sun's colour from the game's own light 0 (S_LIGHT_ARRAY1[0]: x = R,G and y = B, diffuse intensity as halves;
+  // header row 4 = its address).
+  // Dec 12 2026 (band-aid item 26, notes\Workflow\Band-aids.md): the game's own light term, as its material shaders
+  // compute it (0x0609F801 decompiled: colour.rgb x intensity x N.L x albedo x shadow, no 1 / pi; its light values are
+  // stored already scaled by the exposure, as half floats could not hold real sun values): the hit is in the screen's
+  // units with no fitted scale (sp.view[1].w is 1 then). The old rule (the colour as a tint, N.L / pi, brightness from a
+  // scale fitted to the screen) is test builds' "sunmodel=0" and the fallback without light 0: saved logs showed that
+  // fit swinging from 0.22 to 509 for the same sun and exposure (it divided the whole screen colour, ambient included,
+  // by the sun alone). Row 266 w bit 8 = the game's term; sp.view[2][1] = the fitted scale x exposure (fallback).
+  const bool game_sun = (rt_jobs.entries[GiHeaderBase() + 266u].w & 8u) != 0u;
+  vec3 colour = vec3(1.0);
+  const uint sb = GiHeaderBase() + 4u;
+  if (sb < uint(rt_jobs.entries.length()) && rt_jobs.entries[sb].z == 1u) {
+    const uint64_t at = packUint2x32(rt_jobs.entries[sb].xy);
+    const vec2 rg = unpackHalf2x16(LeafU32(at).v);
+    const vec2 bi = unpackHalf2x16(LeafU32(at + uint64_t(4)).v);
+    const vec3 c = vec3(rg, bi.x);
+    // Frame words 336 / 337: the raw sun entry words (the CPU logs the colour it holds).
+    rt_memory_stats[kRtFrameStats + 336u] = LeafU32(at).v;
+    rt_memory_stats[kRtFrameStats + 337u] = LeafU32(at + uint64_t(4)).v;
+    const float peak = max(c.r, max(c.g, c.b));
+    const bool usable = peak > 1.0e-4 && !any(isnan(c)) && !any(isinf(c)) && !isnan(bi.y) && !isinf(bi.y);
+    if (game_sun && usable) {
+      sun = max(c, vec3(0.0)) * max(bi.y, 0.0) * ndl;
+      return;
+    }
+    if (usable) colour = max(c, vec3(0.0)) / peak;
+  }
+  sun = colour * (ndl * 0.31830988618);
+  // The game's term wanted but light 0 not known: the old fitted brightness (sp.view[1].w is 1 in that mode).
+  if (game_sun) sun *= max(sp.view[2][1], 0.0);
+}
+
+// ---- Flicker probe (Dec 10 2026, the author: "stop guessing and add logging that shows these kinds of flickers") ---------
+// The glass pass sets g_probe_on for its first material shading of a pixel. Every 8th pixel (x and y) keeps last frame's
+// state (common.glsli kRtProbeWords, after the frame counters: never cleared): bit 0 the screen gave the full colour,
+// 1 the material was found, 2 sunlit, 3 the material outweighs the colour memory; bits 8-15 brightness (quarter log2
+// steps), 16-31 the hit instance. A probe seen in two frames in a row counts what changed (frame words 363-370; log
+// "flicker probe"): 363 compared, 364 another object hit, 365 screen <-> shaded, 366 material found <-> not, 367 sunlit
+// <-> shadow, 368 brightness jump of 3+ steps (x1.7) with nothing else changed, 369 recorded, 370 material <-> memory.
+bool g_probe_on = false;
+ivec2 g_probe_pix = ivec2(0);
+void ProbeRecord(uint flags, vec3 colour) {
+  if (!g_probe_on) return;
+  g_probe_on = false;
+  if ((g_probe_pix.x & 7) != 0 || (g_probe_pix.y & 7) != 0) return;
+  const uint px = uint(g_probe_pix.x) >> 3u;
+  const uint py = uint(g_probe_pix.y) >> 3u;
+  if (px >= 512u || py >= 256u) return;
+  {
+    // Test builds' "probebox=" (header row 265 y = x0 | y0 << 16, z = x1 | y1 << 16; z 0 = the whole screen).
+    const uvec4 box_row = rt_jobs.entries[GiHeaderBase() + 265u];
+    if (box_row.z != 0u) {
+      const uvec2 p = uvec2(g_probe_pix);
+      if (p.x < (box_row.y & 0xFFFFu) || p.y < (box_row.y >> 16u) || p.x > (box_row.z & 0xFFFFu)
+          || p.y > (box_row.z >> 16u)) {
+        return;
+      }
+    }
+  }
+  const uint at = kRtFrameStats + kRtFrameStatsWords + (py * 512u + px) * 3u;  // 3 words a probe
+  const float lum = dot(max(colour, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+  const uint level = uint(clamp(log2(max(lum, 1.0e-6)) * 4.0 + 128.0, 0.0, 255.0));
+  const uint object = uint(g_rt_hit_instance + 1) & 0xFFFFu;
+  const uint state = (flags & 0xFFu) | (level << 8u) | (object << 16u);
+  // Second word: the frame record (bits 0-7), the hit's scene kind (bits 8-15: its instance mask; 0 = no hit) and the
+  // hit distance (16-31, 1/64 log2 steps; 0 = no hit), so "another object" splits into a real change (the distance
+  // moved > ~5 %) and a renumbered instance (same distance), and a real change names the kinds that went / came.
+  const uint frame = MemoryRecord() & 0xFFu;
+  uint kind = 0u;
+  if (g_rt_hit_instance >= 0 && uint(g_rt_hit_instance) < uint(rt_instances.length())) {
+    kind = (rt_instances[g_rt_hit_instance].custom_index_and_mask >> 24u) & 0xFFu;
+  }
+  const uint dist = g_rt_hit_instance >= 0 && g_rt_hit_t > 0.0
+                        ? uint(clamp(log2(max(g_rt_hit_t, 1.0e-3)) * 64.0 + 32768.0, 1.0, 65535.0))
+                        : 0u;
+  const uint old_state = rt_memory_stats[at];
+  const uint old_word = rt_memory_stats[at + 1u];
+  const uint older = rt_memory_stats[at + 2u];  // two frames ago: object (high 16) | distance (low 16)
+  rt_memory_stats[at] = state;
+  rt_memory_stats[at + 1u] = frame | (kind << 8u) | (dist << 16u);
+  rt_memory_stats[at + 2u] = (old_state & 0xFFFF0000u) | (old_word >> 16u);
+  atomicAdd(rt_memory_stats[kRtFrameStats + 369u], 1u);
+  if (((old_word + 1u) & 0xFFu) != frame) return;
+  atomicAdd(rt_memory_stats[kRtFrameStats + 363u], 1u);
+  if ((old_state >> 16u) != (state >> 16u)) {
+    const int old_dist = int(old_word >> 16u);
+    // 364: a different object (the distance moved > ~5 %, or a hit appeared / went); 371: the same spot under a new
+    // instance number (the scene renumbered it: no visible change).
+    if (old_dist == 0 || dist == 0u || abs(old_dist - int(dist)) > 4) {
+      atomicAdd(rt_memory_stats[kRtFrameStats + 364u], 1u);
+      // 423: it came back: this frame's hit is two frames ago's (distance within ~5 %): on, off, on = flicker, not a
+      // change a moving camera makes once.
+      if (abs(int(older & 0xFFFFu) - int(dist)) <= 4 && (older & 0xFFFFu) != 0u && dist != 0u) {
+        atomicAdd(rt_memory_stats[kRtFrameStats + 423u], 1u);
+      }
+      // Which scene kinds went (405 + mask bit, 413 = no hit before) and came (414 + mask bit, 422 = no hit now).
+      const uint old_kind = old_dist == 0 ? 0u : ((old_word >> 8u) & 0xFFu);
+      const uint new_kind = dist == 0u ? 0u : kind;
+      if (old_kind == 0u) atomicAdd(rt_memory_stats[kRtFrameStats + 413u], 1u);
+      if (new_kind == 0u) atomicAdd(rt_memory_stats[kRtFrameStats + 422u], 1u);
+      for (uint b = 0u; b < 8u; ++b) {
+        if ((old_kind & (1u << b)) != 0u) atomicAdd(rt_memory_stats[kRtFrameStats + 405u + b], 1u);
+        if ((new_kind & (1u << b)) != 0u) atomicAdd(rt_memory_stats[kRtFrameStats + 414u + b], 1u);
+      }
+    } else {
+      atomicAdd(rt_memory_stats[kRtFrameStats + 371u], 1u);
+    }
+    return;
+  }
+  const uint diff = (old_state ^ state) & 0xFFu;
+  if ((diff & 0xF0u) != 0u) {  // the colour source changed: from which reason (373 + old) to which (389 + new)
+    atomicAdd(rt_memory_stats[kRtFrameStats + 373u + ((old_state >> 4u) & 15u)], 1u);
+    atomicAdd(rt_memory_stats[kRtFrameStats + 389u + ((state >> 4u) & 15u)], 1u);
+  }
+  if ((diff & 1u) != 0u) atomicAdd(rt_memory_stats[kRtFrameStats + 365u], 1u);
+  if ((diff & 2u) != 0u) atomicAdd(rt_memory_stats[kRtFrameStats + 366u], 1u);
+  if ((diff & 4u) != 0u) atomicAdd(rt_memory_stats[kRtFrameStats + 367u], 1u);
+  if ((diff & 8u) != 0u) atomicAdd(rt_memory_stats[kRtFrameStats + 370u], 1u);
+  if ((diff & 0x0Fu) == 0u && (diff & 0xF0u) == 0u && abs(int((old_state >> 8u) & 255u) - int(level)) >= 3) {
+    atomicAdd(rt_memory_stats[kRtFrameStats + ((state & 2u) != 0u ? 372u : 368u)], 1u);  // 372: shaded hits, 368: others
+  }
+}
+
+// A hit without (full) colour from the screen: its own material, lit. Fills what the screen part left.
+void MaterialShade(inout RayResult r, vec2 uv0, uint eye) {
+  // The probe's reason nibble (bits 4-7): the trace's reason - 40 (0 on screen, 1 not shown by the screen, 2 no hit,
+  // 4 borrowed from the surface in front, 6 colour memory, 7 object colour, 8 surface colour, 9 distance map).
+  const uint probe_reason = uint(clamp(r.reason - 40, 0, 15)) << 4u;
+  if (!MaterialsOn() || !g_rt_hit_known || r.weight >= 0.999 || r.reason == 44) {
+    if (g_rt_hit_known) ProbeRecord((r.weight >= 0.999 ? 1u : 0u) | probe_reason, r.color);
+    return;
+  }
+  vec3 albedo;
+  vec3 n;
+  uint object;
+  if (!MaterialSurface(g_rt_hit_instance, g_rt_hit_primitive, g_rt_hit_bary, g_rt_hit_t, g_rt_dir, albedo, n, object)) {
+    ProbeRecord(probe_reason, r.color);
+    return;
+  }
+  vec3 sun;
+  vec3 ambient;
+  float lit;
+  // Test builds' "matpart=" (Dec 10 2026, flicker hunt; header row 265 x): 1 grey albedo, 2 no sun, 3 no memory blend,
+  // 4 sun without its shadow ray (always lit), 5 the sun at a quarter of its strength.
+  const uint mat_part_row = rt_jobs.entries[GiHeaderBase() + 265u].x;
+  const uint mat_part = mat_part_row & 255u;
+  // Dec 11 2026 (materials flicker): test builds' "matshare=N" (bits 8-15, percent; 0 = the usual 75 %).
+  const uint mat_share_pct = (mat_part_row >> 8u) & 255u;
+  g_mat_no_shadow = mat_part == 4u;
+  MaterialLight(g_rt_hit_view, n, object, sun, ambient, lit);
+  g_mat_no_shadow = false;
+  if (mat_part == 5u) sun *= 0.25;
+  if (mat_part == 1u) albedo = vec3(0.5);
+  if (mat_part == 2u) {
+    sun = vec3(0.0);
+    lit = 0.0;
+  }
+  vec3 lamps = LampsAt(g_rt_hit_view, n, object);  // Dec 10 2026 (RtPocLampHits; 0 when off)
+  bool lamp_only = false;
+  {
+    const float gain = uintBitsToFloat(rt_jobs.entries[GiHeaderBase() + 4u].w);  // test builds' lampgain (else 1)
+    if (gain > 0.0 && gain < 99.5) lamps *= gain;
+    lamp_only = gain >= 99.5;  // test builds' lampgain=100: material hits show the lamps' light alone
+  }
+  // Lamps are in the same units as the sun (both from S_LIGHT_ARRAY1), so they take the sun's fitted scale (Dec 10
+  // 2026: unscaled they were ~32x too weak at the Eden Club, scale 31.8).
+  lamps *= max(sp.view[1].w, 0.0);
+  vec3 shaded = albedo * (sun * max(sp.view[1].w, 0.0) + ambient + lamps);
+  // RT step 2b (Dec 10 2026, RtPocBrdf): with the material's roughness / metal, the game's split: diffuse = base x
+  // (1 - metal) x (1 - F), specular from the sun (GGX) and the ambient (environment BRDF). Lamps stay diffuse.
+  float brdf_roughness;
+  float brdf_metal;
+  uint brdf_mode;
+  if (MaterialBrdf(g_rt_hit_instance, brdf_roughness, brdf_metal, brdf_mode)) {
+    if (brdf_mode == 2u || brdf_mode == 3u) {  // test builds' brdfview: the read as grey, the whole hit
+      r.color = vec3(brdf_mode == 2u ? brdf_roughness : brdf_metal);
+      r.weight = 1.0;
+      return;
+    }
+    const vec3 v = -g_rt_dir;
+    const float ndv = max(dot(n, v), 1.0e-4);
+    // Test builds' "shinecaps=1" (Dec 12 2026, row 266 w bit 4): the old highlight floor and cap (GameSpecular).
+    const bool shine_old_caps = (rt_jobs.entries[GiHeaderBase() + 266u].w & 4u) != 0u;
+    const vec3 f0 = mix(vec3(0.04), albedo, brdf_metal);
+    const vec3 diffuse_albedo = albedo * (1.0 - brdf_metal);
+    const vec3 env = EnvBrdfApprox(f0, brdf_roughness, ndv);
+    const float scale = max(sp.view[1].w, 0.0);
+    vec3 sun_spec = vec3(0.0);
+    vec3 sun_fresnel = vec3(0.0);
+    if (lit > 0.0) {
+      const vec3 l = sp.view[0].xyz;
+      sun_spec = sun * scale * GameSpecular(n, v, l, brdf_roughness, f0, g_mat_cone_spread, shine_old_caps);
+      const vec3 h = normalize(v + l);
+      sun_fresnel = f0 + (1.0 - f0) * pow(1.0 - max(dot(v, h), 0.0), 5.0);
+    }
+    // Shiny ambient (Dec 11 2026, "hitibl", row 266 z: 1 on, 2 the cubemap light alone): the game's cubemaps at the
+    // hit (its ComputeIBL), the baked GI where no probe holds the hit (as before when off).
+    vec3 spec_ambient = ambient;
+#if RT_AIM
+    const uint hit_ibl = rt_jobs.entries[GiHeaderBase() + 266u].z;
+    if (hit_ibl != 0u) {
+      float ibl_cover;
+      const vec3 ibl = RtHitIbl(g_rt_hit_view, reflect(g_rt_dir, n), brdf_roughness, ibl_cover);
+      spec_ambient = ibl + ambient * (1.0 - ibl_cover);
+      // Words 424-426 (Dec 11 2026; log "hits with the game's cubemaps"): hits asking, hits a probe holds, coverage x 255.
+      atomicAdd(rt_memory_stats[kRtFrameStats + 424u], 1u);
+      if (ibl_cover > 0.0) atomicAdd(rt_memory_stats[kRtFrameStats + 425u], 1u);
+      atomicAdd(rt_memory_stats[kRtFrameStats + 426u], uint(clamp(ibl_cover, 0.0, 1.0) * 255.0 + 0.5));
+      if (hit_ibl == 2u) {
+        r.color = ibl;
+        r.weight = 1.0;
+        return;
+      }
+    }
+#endif
+    shaded = diffuse_albedo * (sun * scale * (1.0 - sun_fresnel) + ambient * (1.0 - env) + lamps)
+             + (shine_old_caps ? min(sun_spec, sun * scale * 4.0 + vec3(1.0e-4)) : sun_spec)  // old: at most 4x
+             + spec_ambient * env;                                                             // the sun's diffuse
+  }
+  if (lamp_only) shaded = lamps;
+  if (any(isnan(shaded)) || any(isinf(shaded))) return;
+  atomicAdd(rt_memory_stats[kRtFrameStats + 329u], 1u);
+  if (lit > 0.0) atomicAdd(rt_memory_stats[kRtFrameStats + 332u], 1u);
+  if (lamp_only) {  // debug view: the whole hit is the lamps' light
+    r.color = shaded;
+    r.weight = 1.0;
+    return;
+  }
+  // Dec 8 2026 (the author: flicker): the material filled up to 75 %, the colour memory the rest. Dec 12 2026 (band-aid item
+  // 25): 100 % by default: the Dec 11 A/B showed no effect from the share, and the flicker it was for was measured as not
+  // there. Test builds' "matshare=75" = the old share.
+  const float kMaterialShare = mat_part == 3u ? 1.0 : (mat_share_pct != 0u ? min(float(mat_share_pct), 100.0) * 0.01 : 1.0);
+  const float kept = max(r.weight, 0.0);
+  const float added = (1.0 - kept) * kMaterialShare;
+  g_mat_applied = added > 0.0;
+  g_mat_shaded = shaded;
+  // Dec 11 2026 (materials flicker; test builds' "memlearn", header row 266 w bit 1): SHaRC-style learning from ray hits.
+  // A material-shaded hit on a static mesh adds its colour to the colour memory (fine and next coarser level, the
+  // fill's averaging), on one pixel of every 4x4 block per record like the fill, so the memory the hit falls back to
+  // on frames without a material converges on the material's colour instead of differing from it.
+  if ((rt_jobs.entries[GiHeaderBase() + 266u].w & 2u) != 0u && added > 0.0 && g_rt_hit_instance >= 0
+      && uint(g_rt_hit_instance) < uint(rt_instances.length())
+      && ((rt_instances[g_rt_hit_instance].custom_index_and_mask >> 24u) & 0x02u) == 0u
+      && ((uint(g_spec_pix.x) & 3u) | ((uint(g_spec_pix.y) & 3u) << 2u)) == (MemoryRecord() & 15u)) {
+    const vec3 learn_world = (sp.inv_view * vec4(g_rt_hit_view, 1.0)).xyz;
+    const vec3 learn_normal = normalize(mat3(sp.inv_view) * n);
+    const int learn_level = MemoryLevel(length(g_rt_hit_view));
+    const uint learn_record = MemoryRecord();
+    if (StoreMemorySample(learn_world, learn_level, shaded, learn_normal, learn_record) != 0u) {
+      atomicAdd(rt_memory_stats[kRtFrameStats + 436u], 1u);  // word 436: samples the hits taught
+    }
+    if (learn_level < kMemoryMaxLevel) StoreMemorySample(learn_world, learn_level + 1, shaded, learn_normal, learn_record);
+  }
+  g_mat_kept_colour = r.color;
+  g_mat_kept = kept;
+  g_mat_added = added;
+  r.color = (r.color * kept + shaded * added) / max(kept + added, 1.0e-4);
+  r.weight = kept + added;
+  ProbeRecord(2u | (lit > 0.0 ? 4u : 0u) | (added > kept ? 8u : 0u) | probe_reason, r.color);
+  if (added > kept) {
+    r.reason = 50;
+    if (CB._iHandleMotion != 0) r.motion = ReflectionMotion(uv0, g_rt_p0, g_rt_half, g_rt_hit_view);
+    const vec4 clip = CB._mProjection[eye] * vec4(g_rt_hit_view, 1.0);
+    r.hit_px = clip.w > 0.0 ? ((clip.xy / clip.w) * 0.5 + 0.5) * vec2(CB._uiOutputViewportSize) : vec2(-1.0e4);
+  }
+}
+
+// The fit: at a hit the screen shows clearly (one pixel in 16), what scale on the sun makes our shading match it.
+void MaterialFit(RayResult r, ivec2 pix) {
+  if (!MaterialsOn() || !g_rt_hit_known || r.reason != 40 || r.weight < 0.8) return;
+  if (((uint(pix.x) * 7u + uint(pix.y) * 13u + MemoryRecord()) & 15u) != 0u) return;
+  vec3 albedo;
+  vec3 n;
+  uint object;
+  if (!MaterialSurface(g_rt_hit_instance, g_rt_hit_primitive, g_rt_hit_bary, g_rt_hit_t, g_rt_dir, albedo, n, object)) {
+    return;
+  }
+  vec3 sun;
+  vec3 ambient;
+  float lit;
+  MaterialLight(g_rt_hit_view, n, object, sun, ambient, lit);
+  if (lit < 0.3) return;
+  const vec3 kLum = vec3(0.2126, 0.7152, 0.0722);
+  const float direct = dot(albedo * sun, kLum);
+  if (!(direct > 1.0e-5)) return;
+  const float seen = max(dot(r.color, kLum) - dot(albedo * ambient, kLum), 0.0);
+  if (isnan(seen) || isinf(seen) || seen > 1.0e4) return;
+  MatAddFloat(330u, seen);
+  MatAddFloat(331u, direct);
+  atomicAdd(rt_memory_stats[kRtFrameStats + 334u], 1u);
+}
+#endif
 
 // One reflection ray of a pixel: generate it, trace it, the colour memory, then (RT_AIM) let the
 // aimed cubemap fill what is left on a static-mesh hit ("aim everything", rt_jobs.flags bit 1, fills
@@ -690,6 +2005,10 @@ RayResult TraceRay(ivec2 pix, int slice, ivec2 noise_pix, vec3 N, float roughnes
                            ^ (uint(noise_pix.x) * 0xC2B2AE35u);
   g_rt_retraced = false;
   RayResult r = TraceRayRt(uv0, P0, N, H, R, roughness, eye, rt_jobs.ray_mask);
+#if RT_LEAF_ALPHA
+  MaterialFit(r, pix);              // native RT step 2: the sun scale, from hits the screen shows
+  MaterialShade(r, uv0, eye);       // ... and hits it does not: their own material (before the colour memory)
+#endif
   ApplyMemory(r, uv0, eye, memory_seed);
   // A moving mesh (a character) hit where the screen does not show it and the memory has no colour
   // for it (its colours are kept 45 records only): it would leave a hole in its shape, where the
@@ -699,7 +2018,8 @@ RayResult TraceRay(ivec2 pix, int slice, ivec2 noise_pix, vec3 N, float roughnes
       && uint(g_rt_hit_instance) < uint(rt_instances.length())
       && ((rt_instances[g_rt_hit_instance].custom_index_and_mask >> 24u) & 0x02u) != 0u
       && (rt_jobs.ray_mask & 0x01u) != 0u) {
-    r = TraceRayRt(uv0, P0, N, H, R, roughness, eye, rt_jobs.ray_mask & 0x01u);
+    // Static meshes and the shadow-map objects (0x04; Dec 8 2026 bug skim: they were left out of this retrace).
+    r = TraceRayRt(uv0, P0, N, H, R, roughness, eye, rt_jobs.ray_mask & 0x05u);
     g_memory_count = false;
     ApplyMemory(r, uv0, eye, memory_seed);
     g_memory_count = true;
@@ -763,7 +2083,7 @@ void GiProbe(ivec2 pix) {
   const bool count = g_memory_count;
   g_learn_object = false;
   g_memory_count = false;
-  RayResult r = TraceRayRt(uv0, P0, n, H, R, 0.0, eye, rt_jobs.ray_mask);
+  RayResult r = TraceRayRt(uv0, P0, n, H, R, 0.0, eye, rt_jobs.ray_mask & ~0x0Cu);  // shadow-map objects: reflections only; 0x08 glass pass only
   ApplyMemory(r, uv0, eye, h);
   g_memory_count = count;
   g_learn_object = learn;
@@ -808,10 +2128,97 @@ void StoreEmpty(ivec2 thread, ivec2 pix, vec4 debug_colour, bool debug, vec3 nor
   StoreDenoiseGuide(thread, pix, normal, roughness, true);
 }
 
+#if RT_LEAF_ALPHA  // the material functions exist only in the material (leaf) variants
+// Dec 13 2026 (matprime, row 266 w bit 64; drop split: "no cache entry" was 100 % "never written"): store a fresh
+// instance's material in its mesh's entry (DGI slots of base colour, roughness, metal) before any ray needs it, the
+// same values MaterialSurface / BrdfChannel store when a ray hits it, so a later remembered copy of the mesh finds
+// them even when no ray happened to hit its fresh instance. Called by the trace's first threads, one instance each.
+uint PrimeChannelSlot(uint bits, uint material, uint limit) {
+  if ((bits & 1u) == 0u || (bits & 16u) != 0u) return 0u;
+  const uint word = (bits >> 8u) & 255u;
+  if (word >= uint(LeafMaterials[nonuniformEXT(material)].words.length())) return 0u;
+  const uint index = LeafMaterials[nonuniformEXT(material)].words[word];
+  return index < limit ? MirrorPack(index) : 0u;
+}
+void PrimeInstanceMaterial(uint instance) {
+  const uint header = GiHeaderBase();
+  if (instance >= rt_jobs.job_count || (rt_jobs.entries[header + 266u].w & 80u) != 80u) return;  // bits 16 + 64
+  const uint base = rt_jobs.capacity + instance * 4u;
+  const uint mrow = header + kRtFirstInstanceRow + rt_jobs.capacity + instance;
+  if (base + 3u >= uint(rt_jobs.entries.length()) || mrow >= uint(rt_jobs.entries.length())) return;
+  const uvec4 b = rt_jobs.entries[base + 1u];
+  const uvec4 c = rt_jobs.entries[base + 2u];
+  if ((c.w & 0x1000000u) == 0u || b.x >= c.z) return;
+  const uint row_w = rt_jobs.entries[mrow].w;
+  const uint source = row_w & 7u;
+  const uint slot = row_w >> 8u;
+  const bool direct_bound = (rt_jobs.entries[header + 266u].w & 32u) != 0u;
+  const bool reused = source >= 3u && source <= 5u && !(direct_bound && source != 4u);
+  if (source < 1u || source > 5u || reused || slot == 0u || slot >= kRtMeshTexSlots) return;
+  const uint at = kRtFrameStats + kRtFrameStatsWords + kRtProbeWords + slot * 8u;
+  const uint word = c.w & 255u;
+  if (word >= uint(LeafMaterials[nonuniformEXT(b.x)].words.length())) return;
+  const uint texture_index = LeafMaterials[nonuniformEXT(b.x)].words[word];
+  if (texture_index >= c.y) return;
+  const uint packed = MirrorPack(texture_index);
+  if (packed == 0u) return;
+  const uint marker = slot;
+  // Roughness / metal (the BRDF row), as BrdfChannel stores them.
+  uint rough_bits = 0u, metal_bits = 0u;
+  const uint brow = header + kRtFirstInstanceRow + 2u * rt_jobs.capacity + instance;
+  if (brow < uint(rt_jobs.entries.length())) {
+    const uvec4 m = rt_jobs.entries[brow];
+    if (m.w != 0u && m.x != 0u) {
+      rough_bits = m.x & 0xFFFFu;
+      metal_bits = m.x >> 16u;
+    }
+  }
+  const uint rough_slot = PrimeChannelSlot(rough_bits, b.x, c.y);
+  const uint metal_slot = PrimeChannelSlot(metal_bits, b.x, c.y);
+  const bool same = rt_memory_stats[at] == marker && rt_memory_stats[at + 1u] == word
+                    && rt_memory_stats[at + 2u] == packed;
+  if (!same) {
+    rt_memory_stats[at] = 0u;  // the marker written last: a reader never takes a half-written entry
+    rt_memory_stats[at + 1u] = word;
+    rt_memory_stats[at + 2u] = packed;
+    rt_memory_stats[at + 3u] = 0xFFFFFFFFu;
+    rt_memory_stats[at + 5u] = 0xFFFFFFFFu;
+    memoryBarrierBuffer();
+    rt_memory_stats[at] = marker;
+  }
+  if (rough_slot != 0u && rt_memory_stats[at + 4u] != rough_slot) {
+    rt_memory_stats[at + 4u] = rough_slot;
+    memoryBarrierBuffer();
+    rt_memory_stats[at + 3u] = (rough_bits >> 8u) & 255u;
+  } else if (rough_slot != 0u) {
+    rt_memory_stats[at + 3u] = (rough_bits >> 8u) & 255u;
+  }
+  if (metal_slot != 0u && rt_memory_stats[at + 6u] != metal_slot) {
+    rt_memory_stats[at + 6u] = metal_slot;
+    memoryBarrierBuffer();
+    rt_memory_stats[at + 5u] = (metal_bits >> 8u) & 255u;
+  } else if (metal_slot != 0u) {
+    rt_memory_stats[at + 5u] = (metal_bits >> 8u) & 255u;
+  }
+  atomicAdd(rt_memory_stats[kRtFrameStats + 727u], 1u);  // word 727: fresh instances primed
+}
+
+#endif  // RT_LEAF_ALPHA (matprime)
+
 // The reflection pass's entry point. RT_NO_MAIN: shaders that use this file's functions with their own
 // main (detroit_rt_gi, Dec 2).
 #ifndef RT_NO_MAIN
 void main() {
+#if RT_LEAF_ALPHA
+  LampPrefilter();  // Dec 10 2026: before any return (barriers); does nothing while RtPocLampHits is off
+#endif
+#if RT_LEAF_ALPHA
+  {
+    // matprime (Dec 13 2026): the first threads of the dispatch, one per instance, store the fresh materials.
+    const uint prime_index = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * gl_WorkGroupSize.x) + gl_GlobalInvocationID.x;
+    if (prime_index < rt_jobs.job_count) PrimeInstanceMaterial(prime_index);
+  }
+#endif
   const ivec2 thread = ivec2(gl_GlobalInvocationID.xy);
   if (gl_GlobalInvocationID.x >= CB._uiOutputViewportSize.x
       || gl_GlobalInvocationID.y >= CB._uiOutputViewportSize.y) {
@@ -1005,6 +2412,25 @@ void main() {
                                   && uint(g_rt_hit_instance) < uint(rt_jobs.entries.length())
                               ? ((rt_jobs.entries[g_rt_hit_instance].w >> 24u) & 7u)
                               : 0u;
+      // Behind the camera (Dec 9 2026, the author: "more real-time off-screen data, including directly behind the
+      // camera"): first rays heading behind the camera (view z > 0.5; the camera looks down -z), 1 pixel in 16:
+      // 348 such rays, what they end on: 349 a live main-view object, 350 an object from the game's off-screen
+      // cameras (mask 0x04), 351 a remembered object, 352 nothing within reach.
+      if ((uint(pix.x) & 3u) == 0u && (uint(pix.y) & 3u) == 0u && g_rt_dir.z > 0.5) {
+        atomicAdd(rt_memory_stats[kRtFrameStats + 348u], 1u);
+        uint where = 352u;
+        if (g_rt_hit_known && g_rt_hit_instance >= 0) {
+          if (first_ghost) {
+            where = 351u;
+          } else if (uint(g_rt_hit_instance) < uint(rt_instances.length())
+                     && ((rt_instances[g_rt_hit_instance].custom_index_and_mask >> 24u) & 0x04u) != 0u) {
+            where = 350u;
+          } else {
+            where = 349u;
+          }
+        }
+        atomicAdd(rt_memory_stats[kRtFrameStats + where], 1u);
+      }
       first_retraced = g_rt_retraced;
       first_mirror = g_rt_mirror_hit;
       first_hidden = g_rt_screen_hidden;
@@ -1077,6 +2503,10 @@ void main() {
   }
   const float out_alpha = (debug_view == 3 || (rt_jobs.flags & 8u) != 0u) ? 1.0 : safe_alpha;
   if (any(isnan(motion)) || any(isinf(motion))) motion = vec2(1024.0);  // invalid = no reprojection
+  // Dec 13 2026 (broken-value check, Gemini G1): a NaN / Inf written as the reflection (word 728; counted, not changed).
+  if (any(isnan(colour)) || any(isinf(colour)) || isnan(out_alpha) || isinf(out_alpha)) {
+    atomicAdd(rt_memory_stats[kRtFrameStats + 728u], 1u);
+  }
   const vec4 packed_out = (CB._iDisplaySSRAlpha != 0 ? vec4(out_alpha, out_alpha, out_alpha, out_alpha)
                                                      : vec4(colour, out_alpha))
                           * fringe;

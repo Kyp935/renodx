@@ -35,7 +35,15 @@ float DgiHalationStrength() { return float((DgiLookCodeB() >> 8u) & 0x7Fu) * 0.0
 // The game's scene exposure (core add-on, psychov22_compression; from the effects add-on's camera
 // capture, only while Night Vision or its view is on). The game's lighting buffers hold real light
 // in cd/m^2 times this value. 0 = unknown.
-float DgiSceneExposure() { return max(shader_injection.psychov22_compression, 0.0); }
+// Rebuild Phase 7 (Dec 11 2026): a value outside the game's whole exposure range counts as unknown. Every zone and
+// cutscene of the game lies within EV ~1-12.5 (notes: Game data scenes), i.e. exposure = 1 / (1.2 x 2^EV) between
+// ~0.00015 and ~0.42; with a margin, anything outside 0.0001-0.5 is a bad read, and the looks then do nothing
+// instead of judging the light level from it. Inside the range nothing changes.
+float DgiSceneExposure()
+{
+    float exposure = max(shader_injection.psychov22_compression, 0.0);
+    return (exposure >= 1.0e-4 && exposure <= 0.5) ? exposure : 0.0;
+}
 
 bool DgiSceneLooksActive() { return (DgiLookCodeA() & 0x3FFFu) != 0u; }
 

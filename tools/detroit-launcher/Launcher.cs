@@ -18,12 +18,12 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Detroit DGI Launcher")]
-[assembly: AssemblyVersion("1.0.2.0")]
+[assembly: AssemblyVersion("1.0.3.0")]
 // The exe's Windows version info (Properties > Details). A bare unsigned exe looks like many malware samples to
 // virus scanners' machine-learning checks (Nexus quarantined 1.0.1 for such hits), so it says what it is (Dec 7 2026).
 // Keep AssemblyFileVersion and AssemblyInformationalVersion equal to AssemblyVersion at each release.
-[assembly: AssemblyFileVersion("1.0.2.0")]
-[assembly: AssemblyInformationalVersion("1.0.2")]
+[assembly: AssemblyFileVersion("1.0.3.0")]
+[assembly: AssemblyInformationalVersion("1.0.3")]
 [assembly: AssemblyProduct("DGI - Detroit Graphical Improvements")]
 [assembly: AssemblyDescription("Detroit DGI Launcher: installs and sets up the DGI graphics mod for Detroit: Become Human")]
 [assembly: AssemblyCompany("Kyp935")]
@@ -42,7 +42,29 @@ namespace DbhLauncher
             try { SetProcessDPIAware(); } catch (Exception) { }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            // Dec 10 2026 review: an unexpected error shows a short message instead of the .NET crash box
+            // (the launcher keeps no log of its own).
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += delegate(object sender, System.Threading.ThreadExceptionEventArgs e)
+            {
+                ShowUnexpectedError(e.Exception);
+            };
+            AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs e)
+            {
+                ShowUnexpectedError(e.ExceptionObject as Exception);
+            };
             Application.Run(new MainForm());
+        }
+
+        static void ShowUnexpectedError(Exception ex)
+        {
+            try
+            {
+                MessageBox.Show("Something went wrong in the launcher:\n" + (ex != null ? ex.Message : "unknown error") +
+                    "\n\nIf it keeps happening, report it with \"Make bug report\" (Game page).", "Detroit DGI Launcher",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            catch (Exception) { }
         }
     }
 
@@ -51,24 +73,76 @@ namespace DbhLauncher
     {
         public static string Get(string path, string section, string key, string fallback)
         {
-            if (!File.Exists(path)) return fallback;
-            string header = "[" + section + "]";
-            bool inside = false;
-            foreach (string raw in File.ReadAllLines(path))
+            // Dec 10 2026 review: read through the cache below. Loading the settings asked for ~80 keys and each
+            // one read the whole file again; the file is now read once and again only when it changes.
+            CachedFile file = Load(path);
+            if (file == null) return fallback;
+            string value;
+            return file.Values.TryGetValue(section + "\n" + key, out value) ? value : fallback;
+        }
+
+        // Dec 10 2026 review: one parsed ini file. Kept until the file's time or size changes.
+        public class CachedFile
+        {
+            public DateTime Time;
+            public long Length;
+            public string[] Lines;
+            public Dictionary<string, string> Values;   // "section\nkey" -> value (the first one, as before)
+        }
+
+        static readonly Dictionary<string, CachedFile> cache = new Dictionary<string, CachedFile>(StringComparer.OrdinalIgnoreCase);
+
+        // The file's lines and values, or null when it does not exist. Read with FileShare.ReadWrite, so it works
+        // while ReShade has ReShade.ini open (File.ReadAllLines failed then).
+        public static CachedFile Load(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return null;
+            FileInfo info = new FileInfo(path);
+            if (!info.Exists) { lock (cache) cache.Remove(path); return null; }
+            CachedFile hit;
+            lock (cache)
+            {
+                if (cache.TryGetValue(path, out hit) && hit.Time == info.LastWriteTimeUtc && hit.Length == info.Length)
+                    return hit;
+            }
+            List<string> lines = new List<string>();
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (StreamReader reader = new StreamReader(fs))
+            {
+                string l;
+                while ((l = reader.ReadLine()) != null) lines.Add(l);
+            }
+            CachedFile file = new CachedFile();
+            file.Time = info.LastWriteTimeUtc;
+            file.Length = info.Length;
+            file.Lines = lines.ToArray();
+            file.Values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            string section = null;
+            foreach (string raw in file.Lines)
             {
                 string line = raw.Trim();
                 if (line.StartsWith("["))
                 {
-                    inside = string.Equals(line, header, StringComparison.OrdinalIgnoreCase);
+                    // Same rule as before: the header is the whole trimmed line, so "[a] ; note" matches no section.
+                    section = (line.EndsWith("]") && line.Length >= 2) ? line.Substring(1, line.Length - 2) : null;
                     continue;
                 }
-                if (!inside) continue;
+                if (section == null) continue;
                 int eq = line.IndexOf('=');
                 if (eq <= 0) continue;
-                if (string.Equals(line.Substring(0, eq).Trim(), key, StringComparison.OrdinalIgnoreCase))
-                    return line.Substring(eq + 1).Trim();
+                string k = section + "\n" + line.Substring(0, eq).Trim();
+                if (!file.Values.ContainsKey(k)) file.Values[k] = line.Substring(eq + 1).Trim();
             }
-            return fallback;
+            lock (cache) cache[path] = file;
+            return file;
+        }
+
+        // Called after the launcher writes the file, so the next read sees the new text even if the time and
+        // size happen to match.
+        public static void Forget(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            lock (cache) cache.Remove(path);
         }
 
         public static void Set(string path, string section, string key, string value)
@@ -97,7 +171,14 @@ namespace DbhLauncher
         public static void SafeWriteAllLines(string path, string[] lines)
         {
             string temp = path + ".dgi-tmp";
-            File.WriteAllLines(temp, lines, new UTF8Encoding(false));
+            // Dec 8 2026 (code skim L9): flushed to the disk before the swap (a power cut must not leave a zero-filled file).
+            using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var writer = new StreamWriter(stream, new UTF8Encoding(false)))
+            {
+                foreach (string line in lines) writer.WriteLine(line);
+                writer.Flush();
+                stream.Flush(true);
+            }
             try
             {
                 if (File.Exists(path)) File.Replace(temp, path, path + ".dgi-bak", true);
@@ -107,13 +188,23 @@ namespace DbhLauncher
             {
                 try { File.Delete(temp); } catch { }
                 throw;
+            }
+            finally
+            {
+                Forget(path);   // Dec 10 2026 review: the cached copy is stale now
             }
         }
 
         public static void SafeWriteAllText(string path, string text)
         {
             string temp = path + ".dgi-tmp";
-            File.WriteAllText(temp, text, new UTF8Encoding(false));
+            using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var writer = new StreamWriter(stream, new UTF8Encoding(false)))
+            {
+                writer.Write(text);
+                writer.Flush();
+                stream.Flush(true);
+            }
             try
             {
                 if (File.Exists(path)) File.Replace(temp, path, path + ".dgi-bak", true);
@@ -123,6 +214,10 @@ namespace DbhLauncher
             {
                 try { File.Delete(temp); } catch { }
                 throw;
+            }
+            finally
+            {
+                Forget(path);   // Dec 10 2026 review: the cached copy is stale now
             }
         }
 
@@ -168,6 +263,21 @@ namespace DbhLauncher
 
     static class IniClear
     {
+        // Dec 10 2026 review: true when the file has a section whose name starts with the prefix (case-insensitive).
+        public static bool HasSection(string path, string prefix)
+        {
+            Ini.CachedFile file = Ini.Load(path);
+            if (file == null) return false;
+            foreach (string raw in file.Lines)
+            {
+                string line = raw.Trim();
+                if (line.StartsWith("[") && line.EndsWith("]") &&
+                    line.Substring(1, line.Length - 2).StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
         // Deletes every section whose name starts with the prefix (case-insensitive).
         // Returns how many sections were removed; other sections are left untouched.
         public static int RemoveSections(string path, string prefix)
@@ -222,6 +332,12 @@ namespace DbhLauncher
 
         static uint Crc32(byte[] data)
         {
+            return Crc32Update(0xFFFFFFFFu, data, 0, data.Length) ^ 0xFFFFFFFFu;
+        }
+
+        // Dec 10 2026 review: the CRC worked out piece by piece, for entries streamed from a file.
+        static uint Crc32Update(uint crc, byte[] data, int offset, int count)
+        {
             if (crcTable == null)
             {
                 uint[] t = new uint[256];
@@ -233,9 +349,74 @@ namespace DbhLauncher
                 }
                 crcTable = t;
             }
-            uint crc = 0xFFFFFFFFu;
-            foreach (byte b in data) crc = crcTable[(crc ^ b) & 0xFF] ^ (crc >> 8);
-            return crc ^ 0xFFFFFFFFu;
+            for (int i = offset; i < offset + count; i++) crc = crcTable[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
+            return crc;
+        }
+
+        // Dec 10 2026 review: an entry written straight from files into the zip (deflated), so big crash dumps are
+        // never held in memory whole. `write` is given a stream to write the entry's bytes into. The header's CRC
+        // and sizes are filled in afterwards.
+        public void AddStreamed(string name, DateTime when, Action<Stream> write)
+        {
+            byte[] nameBytes = Encoding.UTF8.GetBytes(name);
+            if (when.Year < 1980) when = new DateTime(1980, 1, 1);
+            int dosTime = (when.Hour << 11) | (when.Minute << 5) | (when.Second / 2);
+            int dosDate = ((when.Year - 1980) << 9) | (when.Month << 5) | when.Day;
+            uint offset = (uint)output.Position;
+
+            U32(output, 0x04034b50); U16(output, 20); U16(output, 0x0800); U16(output, 8);
+            U16(output, dosTime); U16(output, dosDate); U32(output, 0);
+            U32(output, 0); U32(output, 0);
+            U16(output, nameBytes.Length); U16(output, 0);
+            output.Write(nameBytes, 0, nameBytes.Length);
+            long dataStart = output.Position;
+
+            CrcStream counter;
+            using (System.IO.Compression.DeflateStream d = new System.IO.Compression.DeflateStream(
+                       output, System.IO.Compression.CompressionMode.Compress, true))
+            {
+                counter = new CrcStream(d);
+                write(counter);
+            }
+            long end = output.Position;
+            uint packedSize = (uint)(end - dataStart);
+            uint crc = counter.Crc ^ 0xFFFFFFFFu;
+            uint size = (uint)counter.Length;
+            output.Position = offset + 14;
+            U32(output, crc); U32(output, packedSize); U32(output, size);
+            output.Position = end;
+
+            U32(central, 0x02014b50); U16(central, 20); U16(central, 20); U16(central, 0x0800); U16(central, 8);
+            U16(central, dosTime); U16(central, dosDate); U32(central, crc);
+            U32(central, packedSize); U32(central, size);
+            U16(central, nameBytes.Length); U16(central, 0); U16(central, 0); U16(central, 0); U16(central, 0);
+            U32(central, 0); U32(central, offset);
+            central.Write(nameBytes, 0, nameBytes.Length);
+            count++;
+        }
+
+        // Passes writes on to the deflater and keeps the CRC and the byte count of what went in.
+        class CrcStream : Stream
+        {
+            readonly Stream inner;
+            public uint Crc = 0xFFFFFFFFu;
+            long written;
+            public CrcStream(Stream inner) { this.inner = inner; }
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                Crc = Crc32Update(Crc, buffer, offset, count);
+                written += count;
+                inner.Write(buffer, offset, count);
+            }
+            public override bool CanRead { get { return false; } }
+            public override bool CanSeek { get { return false; } }
+            public override bool CanWrite { get { return true; } }
+            public override long Length { get { return written; } }
+            public override long Position { get { return written; } set { throw new NotSupportedException(); } }
+            public override void Flush() { }
+            public override int Read(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
+            public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+            public override void SetLength(long value) { throw new NotSupportedException(); }
         }
 
         static void U16(Stream s, int v) { s.WriteByte((byte)v); s.WriteByte((byte)(v >> 8)); }
@@ -1344,6 +1525,13 @@ namespace DbhLauncher
         bool hover;
         public event EventHandler ValueChanged;
 
+        // Dec 10 2026 review: the settings are saved after a drag ends, not at every step. Any box being dragged
+        // holds the save back; DragEnded fires once when the drag stops (mouse-up, or the mouse capture was lost,
+        // for example to a message box).
+        static int draggingCount;
+        public static bool AnyDragging { get { return draggingCount > 0; } }
+        public static event EventHandler DragEnded;
+
         public NumBox()
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
@@ -1404,8 +1592,10 @@ namespace DbhLauncher
         {
             decimal v;
             string t = tb.Text.Trim();
-            if (decimal.TryParse(t, System.Globalization.NumberStyles.Number, System.Globalization.CultureInfo.CurrentCulture, out v) ||
-                decimal.TryParse(t, System.Globalization.NumberStyles.Number, System.Globalization.CultureInfo.InvariantCulture, out v))
+            // Dec 8 2026 (code skim L4): NumberStyles.Float, not Number: Number allows thousands separators, so on a
+            // comma-decimal Windows "0.6" read as 6 before the invariant fallback was ever tried.
+            if (decimal.TryParse(t, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.CurrentCulture, out v) ||
+                decimal.TryParse(t, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out v))
                 SetValue(v);
             else
                 UpdateText();
@@ -1458,7 +1648,7 @@ namespace DbhLauncher
             if (e.Button != MouseButtons.Left) return;
             if (e.X < Width - ValueWidth - Theme.Px(6))
             {
-                dragging = true;
+                StartDrag();
                 tb.Focus();
                 SetFromX(e.X);
             }
@@ -1467,13 +1657,36 @@ namespace DbhLauncher
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
+            // Dec 10 2026 review: the button was released where we did not see it (a message box took the mouse).
+            if (dragging && (Control.MouseButtons & MouseButtons.Left) == 0) { EndDrag(); return; }
             if (dragging) SetFromX(e.X);
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
+            EndDrag();
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (!Capture) EndDrag();
+        }
+
+        void StartDrag()
+        {
+            if (dragging) return;
+            dragging = true;
+            draggingCount++;
+        }
+
+        void EndDrag()
+        {
+            if (!dragging) return;
             dragging = false;
+            if (draggingCount > 0) draggingCount--;
+            if (DragEnded != null) DragEnded(this, EventArgs.Empty);
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -1717,8 +1930,10 @@ namespace DbhLauncher
         public static List<string> Names(string path)
         {
             List<string> list = new List<string>();
-            if (!File.Exists(path)) return list;
-            foreach (string raw in File.ReadAllLines(path))
+            // Dec 10 2026 review: through the ini cache (the preset match checked every preset by re-reading launcher.ini).
+            Ini.CachedFile file = Ini.Load(path);
+            if (file == null) return list;
+            foreach (string raw in file.Lines)
             {
                 string line = raw.Trim();
                 if (!line.StartsWith("[" + Prefix) || !line.EndsWith("]")) continue;
@@ -1731,10 +1946,11 @@ namespace DbhLauncher
         public static List<string[]> Load(string path, string name)
         {
             List<string[]> pairs = new List<string[]>();
-            if (!File.Exists(path)) return pairs;
+            Ini.CachedFile file = Ini.Load(path);   // Dec 10 2026 review: through the ini cache
+            if (file == null) return pairs;
             string header = "[" + Prefix + name + "]";
             bool inside = false;
-            foreach (string raw in File.ReadAllLines(path))
+            foreach (string raw in file.Lines)
             {
                 string line = raw.Trim();
                 if (line.StartsWith("["))
@@ -1937,7 +2153,7 @@ namespace DbhLauncher
         // GPU and the ray-tracing add-on at hand). Only then are the cards it replaces greyed out.
         bool RtWillRun() { return RtWanted() && !modDisabled && RtGpuNotice().Length == 0 && File.Exists(RtAddonSource()); }
 
-        // What ray tracing replaces while it runs (Dec 3 2026, author: grey out what it overrides). From the add-on:
+        // What ray tracing replaces while it runs (Dec 3 2026, the author: grey out what it overrides). From the add-on:
         // ray-traced reflections (Reflections shown = Ray traced) replace the SSR trace and use none of SSSR's
         // settings (Split keeps SSSR on the left half); RT GI takes SSGI's place in the GI composite whatever
         // Reflections shown says (Dec 4 2026: with Game's own the RT pass runs without the reflection trace); RTAO
@@ -2189,14 +2405,21 @@ namespace DbhLauncher
         CheckBox chkUpscale;
         Choice cmbUpscaler, cmbScale, cmbFsrVersion, cmbDlssPreset;
         Choice cmbFgMethod;  // under the frame generation card: 0 AMD FSR, 1 NVIDIA DLSS
+        // Dec 13 2026 (the author: "add all the advanced options into the launcher"): NVIDIA DLSS only, display settings.
+        Choice cmbFgMultiplier;  // FrameGenerationMultiplier: 0 = 2x ... 4 = 6x
+        Choice cmbMfgUnlocker;   // MfgUnlocker: 0 Off, 1 On (read when the game starts)
 
-        // Ray Tracing page (Dec 3 2026; author: one launcher, ray tracing ships to everyone, experimental and
+        // Ray Tracing page (Dec 3 2026; the author: one launcher, ray tracing ships to everyone, experimental and
         // Off by default). [renodx-preset1] RayTracing and the RtPoc* keys: the same keys as the "DGI Ray
         // Tracing" window of the ray-tracing effects add-on. Saved with the display settings, never part of
         // a preset. The ray-tracing build of the effects add-on ships in mod\rt\ and is put into the game
         // folder while the switch is on (SyncEffectsAddon).
         CheckBox chkRt, chkRtShadows, chkRtAo, chkRtGi;
         Choice cmbRtView, cmbRtSpecOcc, cmbRtDenoise, cmbRtGhosts, cmbRtMemory, cmbRtUnflagged, cmbRtAim;
+        // Dec 13 2026: the RT window's other reflection options (RtPocShadowMap, RtPocMaterialsLive, RtPocLampViews,
+        // RtPocWiderCulling 0 Off / 1 15 m / 2 30 m, RtPocShine, RtPocSunSoft).
+        Choice cmbRtOffscreen, cmbRtMaterials, cmbRtLampViews, cmbRtWiderCulling, cmbRtShine, cmbRtSunSoft;
+        Choice cmbRtGlass;  // RtPocGlass (Dec 13 2026: shipped again, experimental, Off by default)
         Choice cmbRtShadowFilter, cmbRtAoHistory, cmbRtGiDenoise, cmbRtGiSvgf, cmbRtGameNormals, cmbRtAlbedoUse;
         Choice cmbRtKey;
         NumBox numRtRays, numRtIntensity, numRtSpecOccRadius, numRtShadowStrength, numRtAoStrength, numRtAoRadius;
@@ -2207,6 +2430,7 @@ namespace DbhLauncher
         NumBox numFsrBright, numFsrThin;                                              // Upscaling (FSR only)
         Choice cmbContactLength, cmbContactFilter, cmbContactLamps, cmbContactGlass;  // contact shadows
         Choice cmbSssrShortcuts;                                                      // Reflections
+        Choice cmbSssrEarlyExit;                                                      // Reflections (Dec 13 2026)
         Choice cmbAoTemporal, cmbAoSkip, cmbAoBounce;                                 // Ambient Occlusion
         Choice cmbMbShutter, cmbMbQuality, cmbMbEven;                                 // motion blur (display settings)
         NumBox numLookFilm, numLookNatural, numLookNight, numLookHalation;            // HDR page, Looks (display settings)
@@ -2241,7 +2465,6 @@ namespace DbhLauncher
         Choice cmbSssrUnflagged, cmbSssrUnflaggedRays, cmbSssrCacheUnflagged, cmbSssrCacheSharp, cmbSssrCacheLookups;
         NumBox numSkinDetail, numSkinSoftness, numSkinShine, numSkinBleed;
         Choice cmbSkinQuality;
-        Choice cmbCutReset;  // [renodx-preset1] UpscalerCutReset (Upscaling page)
         // Beyond Ultra (Game graphics page; [renodx-preset1] Ultra*; never part of a preset) and the
         // game's own options each one needs on Ultra.
         Choice cmbUltraShadows, cmbUltraModel, cmbUltraTexture, cmbUltraVolumetric;
@@ -2297,6 +2520,11 @@ namespace DbhLauncher
         Label lblHint, lblSaved;
         int gameCardWidth = 740;
         System.Windows.Forms.Timer saveTimer;
+        // Dec 10 2026 review: slider changes are saved ~300 ms after the last step (or at once when the drag ends),
+        // not at every step. pendingSave: a change is waiting for that save.
+        System.Windows.Forms.Timer settingsSaveTimer;
+        bool pendingSave;
+        Button btnBugReport;   // Dec 10 2026 review: greyed out while the bug report zip is written in the background
         Choice cmbOutputMode, cmbToneMap, cmbPeakSource, cmbCas, cmbAspect;
         NumBox numPeakNits, numGameNits, numUiNits, numExposure, numHighlights, numShadows, numContrast, numSaturation,
             numHighSat, numBlowout, numFlare, numSceneGrade, numCone, numSlope, numCasStrength;
@@ -2334,7 +2562,9 @@ namespace DbhLauncher
             Font = new Font("Segoe UI", 9f * textScale);
             hasNvidia = HasNvidiaGpu();
             BuildUi();
-            Activated += delegate { RefreshStatus(); LoadGameOptions(); };
+            // Dec 8 2026 (code skim L3): settings changed in the game's overlay since the last load or save are loaded
+            // again, so the launcher's next change does not write its stale copy back over them.
+            Activated += delegate { RefreshStatus(); LoadGameOptions(); ReloadIfIniChanged(); };
             Shown += delegate { Initialise(); };
         }
 
@@ -2565,7 +2795,7 @@ namespace DbhLauncher
             n.Configure(min, max, step, decimals);
             n.SetBounds(S(222), S(2), S(340), S(30));
             n.AccessibleName = label;
-            n.ValueChanged += delegate { OnSettingChanged(); };
+            n.ValueChanged += delegate { QueueSettingSave(); };   // Dec 10 2026 review: saved a moment later
             panel.Controls.Add(n);
             tips.SetToolTip(n, tip);
             tips.SetToolTip(n.Editor, tip);
@@ -2728,6 +2958,14 @@ namespace DbhLauncher
             saveTimer = new System.Windows.Forms.Timer();
             saveTimer.Interval = 2500;
             saveTimer.Tick += delegate { saveTimer.Stop(); lblSaved.Visible = false; };
+            settingsSaveTimer = new System.Windows.Forms.Timer();
+            settingsSaveTimer.Interval = 300;
+            settingsSaveTimer.Tick += delegate
+            {
+                settingsSaveTimer.Stop();
+                if (!NumBox.AnyDragging) FlushPendingSave();   // while dragging, the mouse-up saves
+            };
+            NumBox.DragEnded += delegate { if (!NumBox.AnyDragging) FlushPendingSave(); };
 
             // ================================================================ Game page
             AddPage("Game");
@@ -2806,6 +3044,7 @@ namespace DbhLauncher
             btnDiag.Click += delegate { CopyDiagnostics(); };
             tips.SetToolTip(btnDiag, "Copies the versions, your settings and the key lines of ReShade.log to the clipboard, ready to paste into a bug report.");
             Button bugReport = MakeButton(flow, "Make bug report", BtnKind.Normal);
+            btnBugReport = bugReport;
             bugReport.Click += delegate { MakeBugReport(); };
             tips.SetToolTip(bugReport, "Saves one zip on your desktop with ReShade.log, your settings and recent crash files. Attach it to your bug report. Nothing is sent anywhere.");
             btnShortcut = MakeButton(flow, "Add desktop shortcut", BtnKind.Normal);
@@ -3046,11 +3285,7 @@ namespace DbhLauncher
                 new string[] { "Default", "A", "B", "C", "D", "E", "F", "J", "K", "L", "M" },
                 "NVIDIA's DLSS render preset, applied to every quality level. Default lets the driver choose; an unsupported preset falls back to the default. Takes effect the next time DLSS starts.",
                 true, delegate { return EffectiveDlss(); });
-            cmbCutReset = AddComboRow("Reset at camera cuts", new string[] { "Game", "Every cut" },
-                "At some camera switches the game keeps its anti-aliasing history, so DLSS / FSR, the GI and frame generation can show a faint ghost of the previous shot for a few frames. " +
-                "Every cut also clears their history when the game's own reflections notice a cut. Game keeps only the game's own resets. " +
-                "Needs the game's Screen space reflection above Off (Game graphics page). Default Every cut.",
-                true, null);
+            // "Reset at camera cuts" (UpscalerCutReset) removed Dec 12 2026: the mod follows the game's own resets.
             cmbJitter = AddComboRow("Jitter pattern", new string[] { "Game (8 positions)", "AMD / NVIDIA (Halton)" },
                 "DLSS and FSR rebuild fine detail from tiny camera shifts between frames. The game uses only 8 positions; AMD and NVIDIA ask for more at low render scales " +
                 "(72 at Ultra Performance, 32 at Performance). AMD / NVIDIA uses their pattern, so edges and fine detail shimmer less below Native AA. " +
@@ -3104,6 +3339,18 @@ namespace DbhLauncher
                 "streamline-sdk-v2.14.16.zip at github.com/NVIDIA-RTX/Streamline/releases; not included with the mod). " +
                 "NVIDIA DLSS also turns on NVIDIA Reflex. Both methods switch themselves off in menus, pause and loading screens.",
                 false, null);
+            Func<bool> fgDlss = delegate { return cmbFgMethod != null && cmbFgMethod.SelectedIndex == 1; };
+            cmbFgMultiplier = AddComboRow("Frames per rendered frame", new string[] { "2x", "3x", "4x", "5x", "6x" },
+                "NVIDIA DLSS only. How many frames are shown per rendered frame: 2x adds one generated frame (the default), 3x two, " +
+                "4x three, and so on. More than 2x needs an RTX 50 series GPU, or MFG Unlocker on an RTX 40 / 30 / 20 (below). " +
+                "If the GPU allows less, the highest allowed is used. Can also be changed while playing (ReShade overlay). Default 2x.",
+                false, fgDlss);
+            cmbMfgUnlocker = AddComboRow("MFG Unlocker", new string[] { "Off", "On" },
+                "Experimental, NVIDIA DLSS only. Loads MFG Unlocker (github.com/dashdogy/MFG-Unlocker, not included with the mod) so an " +
+                "RTX 40 / 30 / 20 can use more than 2x. Put MFGUnlocker.dll in the game folder (next to DetroitBecomeHuman.exe, " +
+                "not renamed) and switch this on; in its own menu (Backspace) leave its MFG mode on \"Follow game\". Not needed on an " +
+                "RTX 50. Takes effect the next time the game starts. Default Off.",
+                false, fgDlss);
 
             FooterUpscaling();
 
@@ -3120,7 +3367,7 @@ namespace DbhLauncher
                 "Needs a GPU with ray tracing (NVIDIA RTX 20 series or newer, AMD RX 6000 or newer); tested on an RTX 4060 so far. " +
                 "Costs a lot: roughly 5 to 15 ms of GPU time per frame, CPU time, and up to about 1 GB of video memory. " +
                 "Puts the ray-tracing version of the mod into the game folder (switching it off puts the normal one back). Takes effect the next time the game starts. Off by default.");
-            // The main switch has a card of its own (Dec 3 2026, author: "there should be a main switch"); the
+            // The main switch has a card of its own (Dec 3 2026, the author: "there should be a main switch"); the
             // reflections are a card like the other ray-traced effects.
             {
                 Block secRtMain = currentBlock;
@@ -3169,6 +3416,39 @@ namespace DbhLauncher
                 "Where a ray hits scenery that has no remembered colour, On fills in the game's own baked reflection pictures, aimed at the hit. They are low detail and often " +
                 "don't line up (dark blocks, stretched shapes), so this is Off by default. Needs a game restart.",
                 true, null);
+            cmbRtOffscreen = AddComboRow("Off-screen objects", rtOffOn,
+                "The game draws the objects around you (behind and beside the camera too) into its sun shadow map. On adds those objects " +
+                "to the ray-traced reflections, so they can be reflected even when they are off screen. Their shape is exact; their colour " +
+                "comes from the colour memory, or the game's own reflection where none is known yet. Only reflections use them. Default On.",
+                true, null);
+            cmbRtMaterials = AddComboRow("Object materials", rtOffOn,
+                "Reflected objects the screen does not show get their own texture colour, lit by the sun and the surroundings, instead of " +
+                "a remembered colour. Default On.",
+                true, null);
+            cmbRtLampViews = AddComboRow("Lamp views", rtOffOn,
+                "Experimental. The game also draws objects for its lamps' shadows, from each lamp's point of view. On adds those objects " +
+                "to the ray-traced reflections too, so indoors and at night more off-screen things can be reflected live. Needs " +
+                "Off-screen objects On. Default Off.",
+                false, null);
+            cmbRtWiderCulling = AddComboRow("Wider culling", new string[] { "Off", "15 m", "30 m" },
+                "Experimental. The game normally skips everything the camera does not look at. This makes it also draw what is up to this " +
+                "far beside the camera, so ray-traced reflections show more of the real, moving scene around you (mostly outdoors). Costs a " +
+                "little speed (about 3% at 30 m). Turning it on from Off needs a game restart. Default Off.",
+                false, null);
+            cmbRtShine = AddComboRow("Material shine", rtOffOn,
+                "Experimental. Objects seen in ray-traced reflections are shaded with the game's own roughness and metal values, and their " +
+                "shine comes from the game's own reflection cubemaps instead of the plain ambient light. Needs Object materials; the " +
+                "cubemap part also needs Baked reflection images. Default Off.",
+                false, null);
+            cmbRtSunSoft = AddComboRow("Soft sun shadows", rtOffOn,
+                "Experimental. Sun shadows inside ray-traced reflections get the same soft edges as the game's own shadows. Needs Object " +
+                "materials. Default Off.",
+                false, null);
+            cmbRtGlass = AddComboRow("Glass reflections (experimental)", rtOffOn,
+                "Experimental. Windows and other glass get ray-traced reflections in place of the game's baked ones, so they can show " +
+                "people and things behind the camera. Some angles can still lose the reflection. Needs DLSS or FSR upscaling. " +
+                "Takes effect the next time the game starts. Default Off.",
+                false, null);
             cmbRtSpecOcc.SelectedIndexChanged += delegate { Relayout(); };
             cmbRtView.SelectedIndexChanged += delegate { Relayout(); };
 
@@ -3311,7 +3591,7 @@ namespace DbhLauncher
             cmbGiDenoiser = AddComboRow("GI denoiser", new string[] { "Standard", "SVGF" },
                 "Experimental, still being tested. Standard: the temporal smoothing plus the spatial filter set by Denoise mode. SVGF: a variance-guided filter that measures how noisy each pixel's GI still is and blurs only as much as needed, along surfaces and never across edges: calmer GI in dark rooms and at night, with detail kept where the GI is already clean. Costs a little more. Default SVGF.", true, null);
 
-            // Material colours (SSGIGameAlbedo) have no switch since the Dec 5 2026 menu cleanup (author: part of the
+            // Material colours (SSGIGameAlbedo) have no switch since the Dec 5 2026 menu cleanup (the author: part of the
             // intended look): the mod turns them on when GI, contact shadows or coloured bounce is on at start.
 
             // Contact shadows (Bend Studio screen-space shadows). Experimental, off by default.
@@ -3366,6 +3646,11 @@ namespace DbhLauncher
             cmbSssrShortcuts = AddComboRow("Roughness shortcuts", new string[] { "Off", "On" },
                 "Experimental, for more fps. Skips tracing work that doesn't show: rough (blurry) surfaces search with fewer steps and get no extra edge rays, " +
                 "and mirror-like surfaces trace one ray instead of two where both would land on the same pixel. Should look the same. Default On.",
+                true, null);
+            cmbSssrEarlyExit = AddComboRow("Early exit", new string[] { "Off", "On" },
+                "Experimental, for more fps (about 1.5 ms at the Eden Club on an RTX 4060). As in AMD's own reflections: when only a few rays " +
+                "of a group are still searching on a non-mirror surface, the group stops, and those rays count only if they ended on a " +
+                "surface. Looked the same in tests. Default Off.",
                 true, null);
             cmbSssrUnflagged = AddComboRow("Reflect unflagged surfaces", new string[] { "Off", "On" },
                 "Also traces reflections on surfaces the game does not mark for screen-space reflections, for example wet container roofs, which normally only get its baked cubemap. Uses a normal rebuilt from depth and an assumed smooth surface where the game gave no roughness. May add reflections where the game has none. Default On.", false, null);
@@ -3665,10 +3950,23 @@ namespace DbhLauncher
             surfaceRow.Controls.Add(cmbSurface);
 
             Block secNew = AddBlock("What's new", "", false);
-            secNew.FixedHeight = S(460);
-            Label whatsNew = AddLabelTo(secNew.Card, "", "dim", 18, 48, 660, 400);
+            secNew.FixedHeight = S(640);  // Dec 13 2026: 1.0.3's block grew from 5 to 10 lines
+            Label whatsNew = AddLabelTo(secNew.Card, "", "dim", 18, 48, 660, 580);
             whatsNew.TextAlign = ContentAlignment.TopLeft;
             whatsNew.Text =
+                "Version 1.0.3 - frame generation, fixes and ray tracing\r\n" +
+                "Frame generation: NVIDIA multi frame generation, 2x to 6x (DLSS Frame Generation Multiplier; 2x as before).\r\n" +
+                "MFG Unlocker: DGI can load your own MFGUnlocker.dll (off by default; not included with DGI).\r\n" +
+                "DLSS: starts on the right graphics card handle, which fixes a crash with MFG Unlocker.\r\n" +
+                "Camera cuts: upscaling, GI, contact shadows and frame generation reset exactly when the game does.\r\n" +
+                "Global illumination: about 1.5 ms faster and about 340 MB less video memory.\r\n" +
+                "Contact shadows: steadier, and a crash when leaving a level is fixed.\r\n" +
+                "Reflections: optional Early Exit (faster, off by default); Cubemap Occlusion flickers less.\r\n" +
+                "Night Vision look: steadier exposure.\r\n" +
+                "Ray tracing (experimental): much less popping in reflections, better texture detail; new Glass Reflections, Material Shine and Soft Sun Shadows (all off by default).\r\n" +
+                "Steam version: the Ultrawide menu crash fix, the longer upscaling jitter and Wider Culling now work on Steam too (new: please report problems).\r\n" +
+                "Launcher: every in-game option now has a place here; safer installs (undone if something fails), steadier settings saving.\r\n" +
+                "\r\n" +
                 "Version 1.0.2 - launcher and Steam\r\n" +
                 "Steam: the exe patch for render scales below 70% now also works on the Steam version (new: please report problems).\r\n" +
                 "Presets page: a suggested preset for your PC, picked from your graphics card's video memory.\r\n" +
@@ -3690,7 +3988,15 @@ namespace DbhLauncher
                 "Frame rate: frame generation (experimental, AMD FSR or NVIDIA DLSS), a frame limit and Uncap FPS.\r\n" +
                 "HDR and ultrawide support, colour looks, a cleaner depth of field, better motion blur and bloom controls.\r\n" +
                 "Every effect starts Off: turn on what you like, or pick a preset (Quality, Balanced, Performance, Max).";
-            secNew.OnResize = delegate(int w) { whatsNew.Width = w - S(36); };
+            // Dec 13 2026 review: the card's height follows the text at the window's width (a narrow window wraps more lines).
+            secNew.OnResize = delegate(int w)
+            {
+                whatsNew.Width = w - S(36);
+                Size need = TextRenderer.MeasureText(whatsNew.Text, whatsNew.Font, new Size(Math.Max(1, whatsNew.Width), int.MaxValue),
+                    TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
+                whatsNew.Height = need.Height + S(8);
+                secNew.FixedHeight = whatsNew.Top + whatsNew.Height + S(12);
+            };
 
             Block secCredits = AddBlock("Credits and licences", "", false);
             secCredits.FixedHeight = S(200);
@@ -3737,7 +4043,7 @@ namespace DbhLauncher
             MinimumSize = new Size(Math.Min(S(800), area.Width), Math.Min(S(600), area.Height));
             RestoreWindow(area);
             Relayout();
-            FormClosing += delegate { SaveWindow(); };
+            FormClosing += delegate { FlushPendingSave(); SaveWindow(); };   // Dec 10 2026 review: flush a waiting save
             Shown += delegate { ShowWelcome(); };
         }
 
@@ -3898,6 +4204,7 @@ namespace DbhLauncher
             // A built-in or saved preset is written to ReShade.ini below; the running game would overwrite it
             // (launcher review Dec 5 2026).
             if (!EnsureGameClosed()) return;
+            FlushPendingSave();   // Dec 10 2026 review: a waiting slider change is saved before the preset is written
             string name = SelectedPresetName();
             int sel = cmbPreset.SelectedIndex;
             bool builtIn = sel > 0 && sel <= PresetStore.BuiltInNames.Length;
@@ -3909,12 +4216,16 @@ namespace DbhLauncher
                 loading = true;
                 bool keepFg = chkFg.Checked;
                 int keepFgMethod = cmbFgMethod.SelectedIndex;
+                int keepFgMultiplier = cmbFgMultiplier.SelectedIndex;  // Dec 13 2026 review: display settings too
+                int keepMfgUnlocker = cmbMfgUnlocker.SelectedIndex;
                 bool keepFrameLimit = chkFrameLimit.Checked;
                 decimal keepFrameLimitFps = numFrameLimit.Value;
                 decimal keepFrameLimitBackground = numFrameLimitBackground.Value;
                 ResetControlsToDefaults();
                 chkFg.Checked = keepFg;
                 SelectIndex(cmbFgMethod, keepFgMethod);
+                SelectIndex(cmbFgMultiplier, keepFgMultiplier);
+                SelectIndex(cmbMfgUnlocker, keepMfgUnlocker);
                 chkFrameLimit.Checked = keepFrameLimit;
                 numFrameLimit.Value = keepFrameLimitFps;
                 numFrameLimitBackground.Value = keepFrameLimitBackground;
@@ -4288,6 +4599,8 @@ namespace DbhLauncher
             SelectIndex(cmbRtSpecOcc, 1); numRtSpecOccRadius.Value = 1.5m;
             SelectIndex(cmbRtDenoise, 1); SelectIndex(cmbRtGhosts, 1); SelectIndex(cmbRtMemory, 1);
             SelectIndex(cmbRtUnflagged, 1); SelectIndex(cmbRtAim, 0);
+            SelectIndex(cmbRtOffscreen, 1); SelectIndex(cmbRtMaterials, 1); SelectIndex(cmbRtLampViews, 0);
+            SelectIndex(cmbRtWiderCulling, 0); SelectIndex(cmbRtShine, 0); SelectIndex(cmbRtSunSoft, 0); SelectIndex(cmbRtGlass, 0);
             chkRtShadows.Checked = false; numRtShadowStrength.Value = 100; SelectIndex(cmbRtShadowFilter, 1);
             chkRtAo.Checked = false; numRtAoStrength.Value = 100; numRtAoRadius.Value = 0.6m; SelectIndex(cmbRtAoHistory, 1);
             chkRtGi.Checked = false; numRtGiIntensity.Value = 100; numRtGiRays.Value = 2;
@@ -4319,7 +4632,6 @@ namespace DbhLauncher
             SelectIndex(cmbScale, 1);
             SelectIndex(cmbFsrVersion, 0);
             SelectIndex(cmbDlssPreset, 10);
-            SelectIndex(cmbCutReset, 1);
             SelectIndex(cmbJitter, 0); SelectIndex(cmbTexSharp, 0);
             numFsrBright.Value = 0; numFsrThin.Value = 0; SelectIndex(cmbWetMask, 1);
             chkUncap.Checked = false;  // Off, the same as the mod (Dec 5 2026 code review, the author)
@@ -4328,6 +4640,8 @@ namespace DbhLauncher
             numFrameLimitBackground.Value = 0;
             chkFg.Checked = false;
             SelectIndex(cmbFgMethod, 0);
+            SelectIndex(cmbFgMultiplier, 0);
+            SelectIndex(cmbMfgUnlocker, 0);
             numSharp.Value = 0;
         }
 
@@ -4378,6 +4692,7 @@ namespace DbhLauncher
             // Shortcuts, stability and cache filtering match the mod's defaults since the Dec 5 2026 menu cleanup
             // (launcher review Dec 5: Reset still put back the older 0 / 70 / Smooth).
             SelectIndex(cmbSssrShortcuts, 1);
+            SelectIndex(cmbSssrEarlyExit, 0);
             SelectIndex(cmbSssrUnflagged, 1); SelectIndex(cmbSssrUnflaggedRays, 0); SelectIndex(cmbSssrCache, 0); SelectIndex(cmbSssrCacheUnflagged, 1);
             SelectIndex(cmbSssrDenoiser, 1); numSssrDenoiseStability.Value = 100; numSssrDenoiseSharpness.Value = 100;
             SelectIndex(cmbSssrCacheQuality, 1); numSssrCacheStrength.Value = 100; SelectIndex(cmbSssrCacheSharp, 1);
@@ -4890,6 +5205,8 @@ namespace DbhLauncher
             v.Add(new string[] { "CompareShotKey", cmbCompareKey.SelectedIndex.ToString() });
             // Frame generation (Upscaling page): experimental, so never part of a preset.
             v.Add(new string[] { "FrameGeneration", FrameGenerationValue().ToString() });
+            v.Add(new string[] { "FrameGenerationMultiplier", cmbFgMultiplier.SelectedIndex.ToString() });
+            v.Add(new string[] { "MfgUnlocker", cmbMfgUnlocker.SelectedIndex.ToString() });
             // Frame limit (Upscaling page): depends on the display, so never part of a preset.
             v.Add(new string[] { "FrameLimit", chkFrameLimit.Checked ? "1" : "0" });
             v.Add(new string[] { "FrameLimitFps", NumText(numFrameLimit) });
@@ -4923,6 +5240,13 @@ namespace DbhLauncher
             v.Add(new string[] { "RtPocMemory", cmbRtMemory.SelectedIndex.ToString() });
             v.Add(new string[] { "RtPocUnflagged", cmbRtUnflagged.SelectedIndex.ToString() });
             v.Add(new string[] { "RtPocAim", cmbRtAim.SelectedIndex.ToString() });
+            v.Add(new string[] { "RtPocShadowMap", cmbRtOffscreen.SelectedIndex.ToString() });
+            v.Add(new string[] { "RtPocMaterialsLive", cmbRtMaterials.SelectedIndex.ToString() });
+            v.Add(new string[] { "RtPocLampViews", cmbRtLampViews.SelectedIndex.ToString() });
+            v.Add(new string[] { "RtPocWiderCulling", cmbRtWiderCulling.SelectedIndex.ToString() });
+            v.Add(new string[] { "RtPocShine", cmbRtShine.SelectedIndex.ToString() });
+            v.Add(new string[] { "RtPocSunSoft", cmbRtSunSoft.SelectedIndex.ToString() });
+            v.Add(new string[] { "RtPocGlass", cmbRtGlass.SelectedIndex.ToString() });
             v.Add(new string[] { "RtPocShadows", chkRtShadows.Checked ? "1" : "0" });
             v.Add(new string[] { "RtPocShadowStrength", NumText(numRtShadowStrength) });
             v.Add(new string[] { "RtPocShadowFilter", cmbRtShadowFilter.SelectedIndex.ToString() });
@@ -4977,6 +5301,8 @@ namespace DbhLauncher
             int fg = ToInt(Ini.Get(ini, Section, "FrameGeneration", "0"), 0);
             chkFg.Checked = fg != 0;
             SelectIndex(cmbFgMethod, fg == 2 ? 1 : 0);
+            SelectIndex(cmbFgMultiplier, Math.Max(0, Math.Min(4, ToInt(Ini.Get(ini, Section, "FrameGenerationMultiplier", "0"), 0))));
+            SelectIndex(cmbMfgUnlocker, ToInt(Ini.Get(ini, Section, "MfgUnlocker", "0"), 0) != 0 ? 1 : 0);
             chkFrameLimit.Checked = ToInt(Ini.Get(ini, Section, "FrameLimit", "0"), 0) != 0;
             SetNum(numFrameLimit, Ini.Get(ini, Section, "FrameLimitFps", "60"), 60m);
             SetNum(numFrameLimitBackground, Ini.Get(ini, Section, "FrameLimitBackground", "0"), 0m);
@@ -5003,6 +5329,13 @@ namespace DbhLauncher
             SelectIndex(cmbRtMemory, ToInt(Ini.Get(ini, Section, "RtPocMemory", "1"), 1));
             SelectIndex(cmbRtUnflagged, ToInt(Ini.Get(ini, Section, "RtPocUnflagged", "1"), 1));
             SelectIndex(cmbRtAim, ToInt(Ini.Get(ini, Section, "RtPocAim", "0"), 0));
+            SelectIndex(cmbRtOffscreen, ToInt(Ini.Get(ini, Section, "RtPocShadowMap", "1"), 1) != 0 ? 1 : 0);
+            SelectIndex(cmbRtMaterials, ToInt(Ini.Get(ini, Section, "RtPocMaterialsLive", "1"), 1) != 0 ? 1 : 0);
+            SelectIndex(cmbRtLampViews, ToInt(Ini.Get(ini, Section, "RtPocLampViews", "0"), 0) != 0 ? 1 : 0);
+            SelectIndex(cmbRtWiderCulling, Math.Max(0, Math.Min(2, ToInt(Ini.Get(ini, Section, "RtPocWiderCulling", "0"), 0))));
+            SelectIndex(cmbRtShine, ToInt(Ini.Get(ini, Section, "RtPocShine", "0"), 0) != 0 ? 1 : 0);
+            SelectIndex(cmbRtSunSoft, ToInt(Ini.Get(ini, Section, "RtPocSunSoft", "0"), 0) != 0 ? 1 : 0);
+            SelectIndex(cmbRtGlass, ToInt(Ini.Get(ini, Section, "RtPocGlass", "0"), 0) != 0 ? 1 : 0);
             chkRtShadows.Checked = ToInt(Ini.Get(ini, Section, "RtPocShadows", "0"), 0) != 0;
             SetNum(numRtShadowStrength, Ini.Get(ini, Section, "RtPocShadowStrength", "100"), 100m);
             SelectIndex(cmbRtShadowFilter, ToInt(Ini.Get(ini, Section, "RtPocShadowFilter", "1"), 1));
@@ -5047,10 +5380,11 @@ namespace DbhLauncher
                 values.Add(new string[] { "UpscalerBackend", cmbUpscaler.SelectedIndex.ToString() });
                 values.Add(new string[] { "DLSSMode", chkUpscale.Checked ? "1" : "0" });
                 // A low render scale without DLSS/FSR would only blur the game's own TAA.
-                values.Add(new string[] { "ResolutionScalePreset", chkUpscale.Checked ? cmbScale.SelectedIndex.ToString() : "0" });
+                // Dec 8 2026 (code skim L1): "1" (Native AA: the add-on writes 1.0), not "0" (game setting), which left an
+                // earlier low value such as 0.334 in GraphicOptions.JSON.
+                values.Add(new string[] { "ResolutionScalePreset", chkUpscale.Checked ? cmbScale.SelectedIndex.ToString() : "1" });
                 values.Add(new string[] { "FSRVersion", cmbFsrVersion.SelectedIndex.ToString() });
                 values.Add(new string[] { "DLSSPreset", cmbDlssPreset.SelectedIndex.ToString() });
-                values.Add(new string[] { "UpscalerCutReset", cmbCutReset.SelectedIndex.ToString() });
                 values.Add(new string[] { "JitterPattern", cmbJitter.SelectedIndex.ToString() });
                 values.Add(new string[] { "TextureSharpness", cmbTexSharp.SelectedIndex.ToString() });
                 values.Add(new string[] { "FSRBrightPixelStability", NumText(numFsrBright) });
@@ -5095,6 +5429,7 @@ namespace DbhLauncher
                 values.Add(new string[] { "SSSRThickness", NumText(numSssrThickness) });
                 values.Add(new string[] { "SSSRIterations", NumText(numSssrSteps) });
                 values.Add(new string[] { "SSSRRoughnessShortcuts", cmbSssrShortcuts.SelectedIndex.ToString() });
+                values.Add(new string[] { "SSSREarlyExit", cmbSssrEarlyExit.SelectedIndex.ToString() });
                 values.Add(new string[] { "SSSRReflectUnflagged", cmbSssrUnflagged.SelectedIndex.ToString() });
                 values.Add(new string[] { "SSSRUnflaggedRays", cmbSssrUnflaggedRays.SelectedIndex.ToString() });
                 values.Add(new string[] { "CubemapOcclusion", cmbCubeOcclusion.SelectedIndex.ToString() });
@@ -5453,6 +5788,14 @@ namespace DbhLauncher
                 MessageBox.Show(this, "DetroitBecomeHuman.exe was not found in that folder.", Text);
                 return;
             }
+            // Dec 8 2026 (code skim L6): the Epic app name follows the chosen folder (Launch must not start the Epic
+            // copy when another copy was picked).
+            string epicFolder, epicApp;
+            FindGame(out epicFolder, out epicApp);
+            bool sameAsEpic = epicFolder.Length > 0 && string.Equals(
+                Path.GetFullPath(epicFolder).TrimEnd('\\'), Path.GetFullPath(dlg.SelectedPath).TrimEnd('\\'),
+                StringComparison.OrdinalIgnoreCase);
+            epicAppName = sameAsEpic ? epicApp : "";
             SetGameFolder(dlg.SelectedPath);
         }
 
@@ -5493,9 +5836,14 @@ namespace DbhLauncher
         {
             decimal value = fallback;
             float parsed;
+            // Dec 10 2026 review: clamped as a number first. A huge value (an edited or imported preset, or
+            // "Infinity") made (decimal) throw, which stopped the settings from loading.
             if (float.TryParse(text, System.Globalization.NumberStyles.Float,
-                System.Globalization.CultureInfo.InvariantCulture, out parsed))
-                value = (decimal)parsed;
+                System.Globalization.CultureInfo.InvariantCulture, out parsed) && !float.IsNaN(parsed))
+            {
+                double d = Math.Max((double)box.Minimum, Math.Min((double)box.Maximum, (double)parsed));
+                value = (decimal)(float)d;   // through float, so "0.6" stays 0.6 as before
+            }
             box.Value = Math.Max(box.Minimum, Math.Min(box.Maximum, value));
         }
 
@@ -5510,102 +5858,130 @@ namespace DbhLauncher
             box.SelectedIndex = index;
         }
 
+        DateTime lastIniWrite = DateTime.MinValue;
+
+        DateTime IniWriteTime()
+        {
+            try { return File.Exists(ReShadeIni) ? File.GetLastWriteTimeUtc(ReShadeIni) : DateTime.MinValue; }
+            catch (Exception) { return DateTime.MinValue; }
+        }
+
+        void ReloadIfIniChanged()
+        {
+            if (!IsGameFolder(txtFolder.Text) || GameRunning()) return;
+            FlushPendingSave();   // Dec 10 2026 review: a waiting slider change is saved first, as it was before
+            DateTime now = IniWriteTime();
+            if (now != DateTime.MinValue && now != lastIniWrite) LoadSettings();
+        }
+
         void LoadSettings()
         {
+            // Dec 10 2026 review: the controls are about to show the file's values, so a waiting save is dropped.
+            pendingSave = false;
+            if (settingsSaveTimer != null) settingsSaveTimer.Stop();
             bool was = loading;
             loading = true;
-            string ini = ReShadeIni;
-            SelectIndex(cmbUpscaler, ToInt(Ini.Get(ini, Section, "UpscalerBackend", "0"), 0));
-            if (!hasNvidia) SelectIndex(cmbUpscaler, 1);
-            chkUpscale.Checked = ToInt(Ini.Get(ini, Section, "DLSSMode", "1"), 1) != 0;
-            // With upscaling off the game is given "Game setting"; the preset
-            // chosen for upscaling is remembered by the launcher.
-            int scale = ToInt(Ini.Get(ini, Section, "ResolutionScalePreset", "1"), 1);
-            if (!chkUpscale.Checked) scale = ToInt(Ini.Get(configPath, "Launcher", "ScalePreset", "1"), 1);
-            SelectIndex(cmbScale, scale);
-            SelectIndex(cmbFsrVersion, ToInt(Ini.Get(ini, Section, "FSRVersion", "0"), 0));
-            SelectIndex(cmbDlssPreset, ToInt(Ini.Get(ini, Section, "DLSSPreset", "10"), 10));
-            SelectIndex(cmbCutReset, ToInt(Ini.Get(ini, Section, "UpscalerCutReset", "1"), 1));
-            SelectIndex(cmbJitter, ToInt(Ini.Get(ini, Section, "JitterPattern", "0"), 0));
-            SelectIndex(cmbTexSharp, ToInt(Ini.Get(ini, Section, "TextureSharpness", "0"), 0));
-            SetNum(numFsrBright, Ini.Get(ini, Section, "FSRBrightPixelStability", "0"), 0m);
-            SetNum(numFsrThin, Ini.Get(ini, Section, "FSRThinObjectStability", "0"), 0m);
-            SelectIndex(cmbWetMask, ToInt(Ini.Get(ini, Section, "WetSurfaceMask", "1"), 1));
-            chkUncap.Checked = ToInt(Ini.Get(ini, Section, "UncapFps", "0"), 0) != 0;
-            chkGi.Checked = ToInt(Ini.Get(ini, Section, "SSGIEnabled", "0"), 0) != 0;
-            SelectIndex(cmbGiQuality, ToInt(Ini.Get(ini, Section, "SSGIQuality", "3"), 3));
-            SelectIndex(cmbGiRes, ToInt(Ini.Get(ini, Section, "SSGIResolution", "0"), 0));
-            SelectIndex(cmbGiMethod, ToInt(Ini.Get(ini, Section, "SSGIMethod", "2"), 2));
-            SelectIndex(cmbGiNormals, ToInt(Ini.Get(ini, Section, "SSGINormals", "1"), 1));
-            SetNum(numGiIntensity, Ini.Get(ini, Section, "SSGIIntensity", "115"), 115m);
-            SetNum(numGiBounce, Ini.Get(ini, Section, "SSGISecondBounce", "100"), 100m);
-            SetNum(numGiFade, Ini.Get(ini, Section, "SSGIFadeDistance", "300"), 300m);
-            SetNum(numGiBounceLimit, Ini.Get(ini, Section, "SSGIBounceLimit", "1000"), 1000m);
-            SetNum(numGiRadius, Ini.Get(ini, Section, "SSGIRadius", "1.5"), 1.5m);
-            SetNum(numGiThickness, Ini.Get(ini, Section, "SSGIThickness", "0.3"), 0.3m);
-            SetNum(numGiAo, Ini.Get(ini, Section, "SSGIAmbientOcclusion", "0"), 0m);
-            SetNum(numGiSmooth, Ini.Get(ini, Section, "SSGITemporalSmoothing", "95"), 95m);
-            SelectIndex(cmbGiDenoise, ToInt(Ini.Get(ini, Section, "DenoiseMode", "0"), 0));
-            SelectIndex(cmbGiDenoiser, ToInt(Ini.Get(ini, Section, "SSGIDenoiser", "1"), 1));
-            SelectIndex(cmbAoDenoise, cmbGiDenoise.SelectedIndex);
-            chkContact.Checked = ToInt(Ini.Get(ini, Section, "ContactShadows", "0"), 0) != 0;
-            SetNum(numContactStrength, Ini.Get(ini, Section, "ContactShadowsStrength", "100"), 100m);
-            SelectIndex(cmbContactLength, ToInt(Ini.Get(ini, Section, "ContactShadowsLength", "1"), 1));
-            SelectIndex(cmbContactFilter, ToInt(Ini.Get(ini, Section, "ContactShadowsFlickerFilter", "1"), 1));
-            SelectIndex(cmbContactLamps, ToInt(Ini.Get(ini, Section, "ContactShadowsLamps", "0"), 0));
-            SelectIndex(cmbContactGlass, ToInt(Ini.Get(ini, Section, "ContactShadowsBeforeGlass", "1"), 1));
-            SetNum(numSkinDetail, Ini.Get(ini, Section, "SkinDetail", "0"), 0m);
-            SetNum(numSkinSoftness, Ini.Get(ini, Section, "SkinSoftness", "100"), 100m);
-            SetNum(numSkinShine, Ini.Get(ini, Section, "SkinShine", "100"), 100m);
-            SelectIndex(cmbSkinQuality, ToInt(Ini.Get(ini, Section, "SkinQuality", "0"), 0));
-            SetNum(numSkinBleed, Ini.Get(ini, Section, "SkinColorBleed", "0"), 0m);
-            chkSssr.Checked = ToInt(Ini.Get(ini, Section, "SSSREnabled", "0"), 0) != 0;
-            // The ini stores rays per pixel minus one (0 = 1 ray).
-            numSssrRays.Value = Math.Max(1, Math.Min(16, ToInt(Ini.Get(ini, Section, "SSSRRays", "1"), 1) + 1));
-            SetNum(numSssrIntensity, Ini.Get(ini, Section, "SSSRIntensity", "100"), 100m);
-            SetNum(numSssrThickness, Ini.Get(ini, Section, "SSSRThickness", "4"), 4m);
-            SetNum(numSssrSteps, Ini.Get(ini, Section, "SSSRIterations", "128"), 128m);
-            SelectIndex(cmbSssrShortcuts, ToInt(Ini.Get(ini, Section, "SSSRRoughnessShortcuts", "1"), 1));
-            SelectIndex(cmbSssrUnflagged, ToInt(Ini.Get(ini, Section, "SSSRReflectUnflagged", "1"), 1));
-            SelectIndex(cmbSssrUnflaggedRays, ToInt(Ini.Get(ini, Section, "SSSRUnflaggedRays", "0"), 0));
-            SelectIndex(cmbCubeOcclusion, ToInt(Ini.Get(ini, Section, "CubemapOcclusion", "0"), 0));
-            SetNum(numCubeOccStrength, Ini.Get(ini, Section, "CubemapOcclusionStrength", "100"), 100m);
-            SetNum(numCubeOccRadius, Ini.Get(ini, Section, "CubemapOcclusionRadius", "1"), 1m);
-            SelectIndex(cmbCubeHardening, ToInt(Ini.Get(ini, Section, "CubemapContactHardening", "0"), 0));
-            SetNum(numCubeHardStrength, Ini.Get(ini, Section, "CubemapContactHardeningStrength", "100"), 100m);
-            SelectIndex(cmbSssrDenoiser, ToInt(Ini.Get(ini, Section, "SSSRDenoiser", "1"), 1));
-            SetNum(numSssrDenoiseStability, Ini.Get(ini, Section, "SSSRDenoiseStability", "100"), 100m);
-            SetNum(numSssrDenoiseSharpness, Ini.Get(ini, Section, "SSSRDenoiseSharpness", "100"), 100m);
-            SelectIndex(cmbSssrCache, ToInt(Ini.Get(ini, Section, "SSSRCache", "0"), 0));
-            SelectIndex(cmbSssrCacheUnflagged, ToInt(Ini.Get(ini, Section, "SSSRCacheUnflagged", "1"), 1));
-            SelectIndex(cmbSssrCacheQuality, ToInt(Ini.Get(ini, Section, "SSSRCacheQuality", "1"), 1));
-            SetNum(numSssrCacheStrength, Ini.Get(ini, Section, "SSSRCacheIntensity", "100"), 100m);
-            SelectIndex(cmbSssrCacheSharp, ToInt(Ini.Get(ini, Section, "SSSRCacheSharp", "1"), 1));
-            SelectIndex(cmbSssrCacheLookups, ToInt(Ini.Get(ini, Section, "SSSRCacheLookups", "1"), 1));
-            SelectIndex(cmbSssrCacheLayers, ToInt(Ini.Get(ini, Section, "SSSRCacheLayers", "0"), 0));
-            SelectIndex(cmbSssrCacheLifetime, ToInt(Ini.Get(ini, Section, "SSSRCacheLifetime", "0"), 0));
-            SetNum(numSssrCacheAge, Ini.Get(ini, Section, "SSSRCacheMaxAge", "300"), 300m);
-            int aoSource = ToInt(Ini.Get(ini, Section, "AOSource", "0"), 0);
-            chkAo.Checked = aoSource != 0;
-            SelectIndex(cmbAoMethod, aoSource >= 3 ? 2 : (aoSource == 2 ? 1 : 0));
-            SelectIndex(cmbAoQuality, ToInt(Ini.Get(ini, Section, "AOQuality", "2"), 2));
-            SetNum(numAoRadius, Ini.Get(ini, Section, "AORadius", "0.6"), 0.6m);
-            SetNum(numAoStrength, Ini.Get(ini, Section, "AOStrength", "100"), 100m);
-            SelectIndex(cmbAoTemporal, ToInt(Ini.Get(ini, Section, "AOTemporalFilter", "1"), 1));
-            SelectIndex(cmbAoSkip, ToInt(Ini.Get(ini, Section, "AOSkipGamePasses", "1"), 1));
-            SelectIndex(cmbAoBounce, ToInt(Ini.Get(ini, Section, "AOColorBounce", "0"), 0));
-            SelectIndex(cmbDofMode, Math.Min(2, ToInt(Ini.Get(ini, Section, "DepthOfFieldMode", "1"), 1)));
-            SelectIndex(cmbDofQuality, ToInt(Ini.Get(ini, Section, "DepthOfFieldQuality", "1"), 1));
-            SetNum(numDofFocus, Ini.Get(ini, Section, "DepthOfFieldFocusDistance", "100"), 100m);
-            SetNum(numDofBlur, Ini.Get(ini, Section, "DepthOfFieldBlurRadius", "100"), 100m);
-            SetNum(numDofFar, Ini.Get(ini, Section, "DepthOfFieldFarStrength", "100"), 100m);
-            SetNum(numDofTransition, Ini.Get(ini, Section, "DepthOfFieldVanillaTransition", "100"), 100m);
-            Relayout();
-            int sharp = ToInt(Ini.Get(ini, Section, "DLAASharpening", "0"), 0);
-            numSharp.Value = Math.Max(0, Math.Min(100, sharp));
-            LoadDisplay();
-            LoadGameOptions();
-            loading = was;
+            // Dec 10 2026 review: try/finally, so an error while reading leaves "loading" as it was (before, every
+            // later change was silently ignored).
+            try
+            {
+                string ini = ReShadeIni;
+                lastIniWrite = IniWriteTime();
+                SelectIndex(cmbUpscaler, ToInt(Ini.Get(ini, Section, "UpscalerBackend", "0"), 0));
+                if (!hasNvidia) SelectIndex(cmbUpscaler, 1);
+                chkUpscale.Checked = ToInt(Ini.Get(ini, Section, "DLSSMode", "1"), 1) != 0;
+                // With upscaling off the game is given "Game setting"; the preset
+                // chosen for upscaling is remembered by the launcher.
+                int scale = ToInt(Ini.Get(ini, Section, "ResolutionScalePreset", "1"), 1);
+                if (!chkUpscale.Checked) scale = ToInt(Ini.Get(configPath, "Launcher", "ScalePreset", "1"), 1);
+                SelectIndex(cmbScale, scale);
+                SelectIndex(cmbFsrVersion, ToInt(Ini.Get(ini, Section, "FSRVersion", "0"), 0));
+                SelectIndex(cmbDlssPreset, ToInt(Ini.Get(ini, Section, "DLSSPreset", "10"), 10));
+                SelectIndex(cmbJitter, ToInt(Ini.Get(ini, Section, "JitterPattern", "0"), 0));
+                SelectIndex(cmbTexSharp, ToInt(Ini.Get(ini, Section, "TextureSharpness", "0"), 0));
+                SetNum(numFsrBright, Ini.Get(ini, Section, "FSRBrightPixelStability", "0"), 0m);
+                SetNum(numFsrThin, Ini.Get(ini, Section, "FSRThinObjectStability", "0"), 0m);
+                SelectIndex(cmbWetMask, ToInt(Ini.Get(ini, Section, "WetSurfaceMask", "1"), 1));
+                chkUncap.Checked = ToInt(Ini.Get(ini, Section, "UncapFps", "0"), 0) != 0;
+                chkGi.Checked = ToInt(Ini.Get(ini, Section, "SSGIEnabled", "0"), 0) != 0;
+                SelectIndex(cmbGiQuality, ToInt(Ini.Get(ini, Section, "SSGIQuality", "3"), 3));
+                SelectIndex(cmbGiRes, ToInt(Ini.Get(ini, Section, "SSGIResolution", "0"), 0));
+                SelectIndex(cmbGiMethod, ToInt(Ini.Get(ini, Section, "SSGIMethod", "2"), 2));
+                SelectIndex(cmbGiNormals, ToInt(Ini.Get(ini, Section, "SSGINormals", "1"), 1));
+                SetNum(numGiIntensity, Ini.Get(ini, Section, "SSGIIntensity", "115"), 115m);
+                SetNum(numGiBounce, Ini.Get(ini, Section, "SSGISecondBounce", "100"), 100m);
+                SetNum(numGiFade, Ini.Get(ini, Section, "SSGIFadeDistance", "300"), 300m);
+                SetNum(numGiBounceLimit, Ini.Get(ini, Section, "SSGIBounceLimit", "1000"), 1000m);
+                SetNum(numGiRadius, Ini.Get(ini, Section, "SSGIRadius", "1.5"), 1.5m);
+                SetNum(numGiThickness, Ini.Get(ini, Section, "SSGIThickness", "0.3"), 0.3m);
+                SetNum(numGiAo, Ini.Get(ini, Section, "SSGIAmbientOcclusion", "0"), 0m);
+                SetNum(numGiSmooth, Ini.Get(ini, Section, "SSGITemporalSmoothing", "95"), 95m);
+                SelectIndex(cmbGiDenoise, ToInt(Ini.Get(ini, Section, "DenoiseMode", "0"), 0));
+                SelectIndex(cmbGiDenoiser, ToInt(Ini.Get(ini, Section, "SSGIDenoiser", "1"), 1));
+                SelectIndex(cmbAoDenoise, cmbGiDenoise.SelectedIndex);
+                chkContact.Checked = ToInt(Ini.Get(ini, Section, "ContactShadows", "0"), 0) != 0;
+                SetNum(numContactStrength, Ini.Get(ini, Section, "ContactShadowsStrength", "100"), 100m);
+                SelectIndex(cmbContactLength, ToInt(Ini.Get(ini, Section, "ContactShadowsLength", "1"), 1));
+                SelectIndex(cmbContactFilter, ToInt(Ini.Get(ini, Section, "ContactShadowsFlickerFilter", "1"), 1));
+                SelectIndex(cmbContactLamps, ToInt(Ini.Get(ini, Section, "ContactShadowsLamps", "0"), 0));
+                SelectIndex(cmbContactGlass, ToInt(Ini.Get(ini, Section, "ContactShadowsBeforeGlass", "1"), 1));
+                SetNum(numSkinDetail, Ini.Get(ini, Section, "SkinDetail", "0"), 0m);
+                SetNum(numSkinSoftness, Ini.Get(ini, Section, "SkinSoftness", "100"), 100m);
+                SetNum(numSkinShine, Ini.Get(ini, Section, "SkinShine", "100"), 100m);
+                SelectIndex(cmbSkinQuality, ToInt(Ini.Get(ini, Section, "SkinQuality", "0"), 0));
+                SetNum(numSkinBleed, Ini.Get(ini, Section, "SkinColorBleed", "0"), 0m);
+                chkSssr.Checked = ToInt(Ini.Get(ini, Section, "SSSREnabled", "0"), 0) != 0;
+                // The ini stores rays per pixel minus one (0 = 1 ray).
+                numSssrRays.Value = Math.Max(1, Math.Min(16, ToInt(Ini.Get(ini, Section, "SSSRRays", "1"), 1) + 1));
+                SetNum(numSssrIntensity, Ini.Get(ini, Section, "SSSRIntensity", "100"), 100m);
+                SetNum(numSssrThickness, Ini.Get(ini, Section, "SSSRThickness", "4"), 4m);
+                SetNum(numSssrSteps, Ini.Get(ini, Section, "SSSRIterations", "128"), 128m);
+                SelectIndex(cmbSssrShortcuts, ToInt(Ini.Get(ini, Section, "SSSRRoughnessShortcuts", "1"), 1));
+                SelectIndex(cmbSssrEarlyExit, ToInt(Ini.Get(ini, Section, "SSSREarlyExit", "0"), 0) != 0 ? 1 : 0);
+                SelectIndex(cmbSssrUnflagged, ToInt(Ini.Get(ini, Section, "SSSRReflectUnflagged", "1"), 1));
+                SelectIndex(cmbSssrUnflaggedRays, ToInt(Ini.Get(ini, Section, "SSSRUnflaggedRays", "0"), 0));
+                SelectIndex(cmbCubeOcclusion, ToInt(Ini.Get(ini, Section, "CubemapOcclusion", "0"), 0));
+                SetNum(numCubeOccStrength, Ini.Get(ini, Section, "CubemapOcclusionStrength", "100"), 100m);
+                SetNum(numCubeOccRadius, Ini.Get(ini, Section, "CubemapOcclusionRadius", "1"), 1m);
+                SelectIndex(cmbCubeHardening, ToInt(Ini.Get(ini, Section, "CubemapContactHardening", "0"), 0));
+                SetNum(numCubeHardStrength, Ini.Get(ini, Section, "CubemapContactHardeningStrength", "100"), 100m);
+                SelectIndex(cmbSssrDenoiser, ToInt(Ini.Get(ini, Section, "SSSRDenoiser", "1"), 1));
+                SetNum(numSssrDenoiseStability, Ini.Get(ini, Section, "SSSRDenoiseStability", "100"), 100m);
+                SetNum(numSssrDenoiseSharpness, Ini.Get(ini, Section, "SSSRDenoiseSharpness", "100"), 100m);
+                SelectIndex(cmbSssrCache, ToInt(Ini.Get(ini, Section, "SSSRCache", "0"), 0));
+                SelectIndex(cmbSssrCacheUnflagged, ToInt(Ini.Get(ini, Section, "SSSRCacheUnflagged", "1"), 1));
+                SelectIndex(cmbSssrCacheQuality, ToInt(Ini.Get(ini, Section, "SSSRCacheQuality", "1"), 1));
+                SetNum(numSssrCacheStrength, Ini.Get(ini, Section, "SSSRCacheIntensity", "100"), 100m);
+                SelectIndex(cmbSssrCacheSharp, ToInt(Ini.Get(ini, Section, "SSSRCacheSharp", "1"), 1));
+                SelectIndex(cmbSssrCacheLookups, ToInt(Ini.Get(ini, Section, "SSSRCacheLookups", "1"), 1));
+                SelectIndex(cmbSssrCacheLayers, ToInt(Ini.Get(ini, Section, "SSSRCacheLayers", "0"), 0));
+                SelectIndex(cmbSssrCacheLifetime, ToInt(Ini.Get(ini, Section, "SSSRCacheLifetime", "0"), 0));
+                SetNum(numSssrCacheAge, Ini.Get(ini, Section, "SSSRCacheMaxAge", "300"), 300m);
+                int aoSource = ToInt(Ini.Get(ini, Section, "AOSource", "0"), 0);
+                chkAo.Checked = aoSource != 0;
+                SelectIndex(cmbAoMethod, aoSource >= 3 ? 2 : (aoSource == 2 ? 1 : 0));
+                SelectIndex(cmbAoQuality, ToInt(Ini.Get(ini, Section, "AOQuality", "2"), 2));
+                SetNum(numAoRadius, Ini.Get(ini, Section, "AORadius", "0.6"), 0.6m);
+                SetNum(numAoStrength, Ini.Get(ini, Section, "AOStrength", "100"), 100m);
+                SelectIndex(cmbAoTemporal, ToInt(Ini.Get(ini, Section, "AOTemporalFilter", "1"), 1));
+                SelectIndex(cmbAoSkip, ToInt(Ini.Get(ini, Section, "AOSkipGamePasses", "1"), 1));
+                SelectIndex(cmbAoBounce, ToInt(Ini.Get(ini, Section, "AOColorBounce", "0"), 0));
+                SelectIndex(cmbDofMode, Math.Min(2, ToInt(Ini.Get(ini, Section, "DepthOfFieldMode", "1"), 1)));
+                SelectIndex(cmbDofQuality, ToInt(Ini.Get(ini, Section, "DepthOfFieldQuality", "1"), 1));
+                SetNum(numDofFocus, Ini.Get(ini, Section, "DepthOfFieldFocusDistance", "100"), 100m);
+                SetNum(numDofBlur, Ini.Get(ini, Section, "DepthOfFieldBlurRadius", "100"), 100m);
+                SetNum(numDofFar, Ini.Get(ini, Section, "DepthOfFieldFarStrength", "100"), 100m);
+                SetNum(numDofTransition, Ini.Get(ini, Section, "DepthOfFieldVanillaTransition", "100"), 100m);
+                Relayout();
+                int sharp = ToInt(Ini.Get(ini, Section, "DLAASharpening", "0"), 0);
+                numSharp.Value = Math.Max(0, Math.Min(100, sharp));
+                LoadDisplay();
+                LoadGameOptions();
+            }
+            finally
+            {
+                loading = was;
+            }
             UpdateModified();
             PreselectSuggestedIfFresh();
         }
@@ -5623,11 +5999,38 @@ namespace DbhLauncher
             UpdatePresetButtons();
         }
 
+        // Dec 10 2026 review: a slider step only marks the settings to be saved; the save runs ~300 ms after the
+        // last step, when the drag ends, or before anything else reads or writes ReShade.ini (FlushPendingSave).
+        void QueueSettingSave()
+        {
+            UpdateModified();
+            if (loading) return;
+            if (!IsGameFolder(txtFolder.Text)) return;
+            pendingSave = true;
+            settingsSaveTimer.Stop();
+            settingsSaveTimer.Start();
+        }
+
+        // Saves a waiting slider change now (nothing when none is waiting).
+        void FlushPendingSave()
+        {
+            if (!pendingSave) return;
+            pendingSave = false;
+            if (settingsSaveTimer != null) settingsSaveTimer.Stop();
+            OnSettingChanged();
+        }
+
         void OnSettingChanged()
         {
             UpdateModified();
             if (loading) return;
             if (!IsGameFolder(txtFolder.Text)) return;
+            // Dec 10 2026 review: this saves every setting, so a waiting slider save is covered too.
+            pendingSave = false;
+            if (settingsSaveTimer != null) settingsSaveTimer.Stop();
+            // Dec 10 2026 review: never show the message box in the middle of a slider drag (it took the mouse-up,
+            // so the slider kept following the mouse). The drag's end saves, and shows it then.
+            if (NumBox.AnyDragging) { pendingSave = true; return; }
             // While the game runs, the mod writes all its values back to ReShade.ini whenever its
             // own menu changes, so a change saved here could be lost without a word (Dec 2 2026
             // code review). Same rule as the game's own options page.
@@ -5644,7 +6047,11 @@ namespace DbhLauncher
                 List<string[]> values = CollectSettings();
                 values.AddRange(CollectDisplay());
                 Ini.SetMany(ini, Section, values);
-                Ini.Set(configPath, "Launcher", "ScalePreset", cmbScale.SelectedIndex.ToString());
+                lastIniWrite = IniWriteTime();
+                // Dec 8 2026 (code skim L8): launcher.ini apart, so a read-only launcher folder does not block the game
+                // folder's settings or the ray-tracing add-on swap below.
+                try { Ini.Set(configPath, "Launcher", "ScalePreset", cmbScale.SelectedIndex.ToString()); }
+                catch (Exception) { }
                 ShowSaved();
                 // The Ray tracing switch picks which effects add-on is in the game folder.
                 string syncError = SyncEffectsAddon();
@@ -5996,7 +6403,20 @@ namespace DbhLauncher
                 return "The exe backup does not match this version of the game (the game was probably updated), so it was not used: " +
                        "it could break the game. To get the original exe back, use Verify in the Epic Games Launcher " +
                        "(Steam: Properties > Installed Files > Verify integrity of game files).";
-            File.Copy(backup, exe, true);
+            // Dec 10 2026 review: copied next to the exe first and then swapped in, so a failed or cut-off copy never
+            // leaves a broken exe (File.Copy wrote over the exe directly).
+            string temp = exe + ".dgi-tmp";
+            try
+            {
+                File.Copy(backup, temp, true);
+                if (!SameFiles(backup, temp)) throw new IOException("Copying the exe backup was incomplete.");
+                File.Replace(temp, exe, null, true);
+            }
+            catch
+            {
+                try { if (File.Exists(temp)) File.Delete(temp); } catch (Exception) { }
+                throw;
+            }
             restored = true;
             return "The original exe was restored.";
         }
@@ -6311,13 +6731,25 @@ namespace DbhLauncher
                 FileInfo info = new FileInfo(path);
                 string key = path + "|" + info.LastWriteTimeUtc.Ticks + "|" + info.Length;
                 if (key == lastLogKey) return;
-                string text;
-                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete))
-                using (StreamReader reader = new StreamReader(fs))
-                    text = reader.ReadToEnd();
-                MatchCollection found = Regex.Matches(text,
-                    @"created upscaler (.+?) render=(\d+)x(\d+) output=(\d+)x(\d+)");
+                // Dec 10 2026 review: only the last 256 KB is read first (the log can be a few MB and this ran at every
+                // focus change); the whole log only when that part has no upscaler line.
+                const int tailBytes = 256 * 1024;
+                string pattern = @"created upscaler (.+?) render=(\d+)x(\d+) output=(\d+)x(\d+)";
+                MatchCollection found = null;
+                if (info.Length > tailBytes)
+                {
+                    found = Regex.Matches(Encoding.UTF8.GetString(ReadShared(path, info.Length - tailBytes, tailBytes)), pattern);
+                    if (found.Count == 0) found = null;
+                }
+                if (found == null)
+                {
+                    string text;
+                    using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read,
+                        FileShare.ReadWrite | FileShare.Delete))
+                    using (StreamReader reader = new StreamReader(fs))
+                        text = reader.ReadToEnd();
+                    found = Regex.Matches(text, pattern);
+                }
                 if (found.Count == 0)
                 {
                     lblSession.Text = "Last session: no FSR upscaler recorded (DLSS, native TAA, or the mod did not load)";
@@ -6415,7 +6847,12 @@ namespace DbhLauncher
                     MessageBox.Show(this, "There is no ReShade.ini in the game folder yet, so nothing to clear.", Text);
                     return;
                 }
-                File.Copy(ini, ini + ".bak", true);
+                // Dec 10 2026 review: a waiting slider save would write the old values back after the clear.
+                pendingSave = false;
+                settingsSaveTimer.Stop();
+                // Dec 10 2026 review: the backup is made only when something will be removed. Before, every click
+                // replaced ReShade.ini.bak, so a second click lost the backup of the settings cleared by the first.
+                if (IniClear.HasSection(ini, "renodx-preset")) File.Copy(ini, ini + ".bak", true);
                 int removed = IniClear.RemoveSections(ini, "renodx-preset");
                 loading = true;
                 ResetControlsToDefaults();
@@ -6463,15 +6900,40 @@ namespace DbhLauncher
                     if (new FileInfo(tmp).Length != new FileInfo(src).Length)
                         throw new IOException("Copying " + name + " into the game folder was incomplete.");
                 }
-                foreach (string name in ModFiles)
+                // Dec 10 2026 (release skim item 12): all or nothing. Each replace keeps the old file as ".dgi-prev";
+                // if any swap fails (a locked file midway), every file already swapped gets its old version back,
+                // so the game folder never ends with new and old add-ons mixed. The backups go once all swapped.
+                List<KeyValuePair<string, string>> swapped = new List<KeyValuePair<string, string>>();
+                try
                 {
-                    string dest = Path.Combine(txtFolder.Text, name);
-                    string tmp = dest + ".new";
-                    // Replace swaps the file in one step: if it fails, the old file is still there.
-                    if (File.Exists(dest)) File.Replace(tmp, dest, null);
-                    else File.Move(tmp, dest);
-                    staged.Remove(tmp);
-                    string off = dest + ".off";
+                    foreach (string name in ModFiles)
+                    {
+                        string dest = Path.Combine(txtFolder.Text, name);
+                        string tmp = dest + ".new";
+                        string prev = dest + ".dgi-prev";
+                        if (File.Exists(prev)) File.Delete(prev);
+                        if (File.Exists(dest)) { File.Replace(tmp, dest, prev); swapped.Add(new KeyValuePair<string, string>(dest, prev)); }
+                        else { File.Move(tmp, dest); swapped.Add(new KeyValuePair<string, string>(dest, null)); }
+                        staged.Remove(tmp);
+                    }
+                }
+                catch (Exception)
+                {
+                    for (int k = swapped.Count - 1; k >= 0; k--)
+                    {
+                        try
+                        {
+                            if (swapped[k].Value != null) File.Replace(swapped[k].Value, swapped[k].Key, null);
+                            else File.Delete(swapped[k].Key);
+                        }
+                        catch (Exception) { }
+                    }
+                    throw;
+                }
+                foreach (KeyValuePair<string, string> s in swapped)
+                {
+                    if (s.Value != null) { try { File.Delete(s.Value); } catch (Exception) { } }
+                    string off = s.Key + ".off";
                     if (File.Exists(off)) File.Delete(off);
                 }
                 string marker = Path.Combine(txtFolder.Text, TestBuildMarker);
@@ -6588,8 +7050,43 @@ namespace DbhLauncher
                     removed.Add(name);
                 }
                 if (File.Exists(Path.Combine(folder, TestBuildMarker))) File.Delete(Path.Combine(folder, TestBuildMarker));
+                // Dec 8 2026 (code skim L2): the plain game must not keep a low render scale from an upscaling preset
+                // (as Mod off does).
+                string json = Path.Combine(folder, "GraphicOptions.JSON");
+                if (File.Exists(json))
+                {
+                    string text = File.ReadAllText(json);
+                    string fixedText = Regex.Replace(text, "(\"RESOLUTION_SCALING\"\\s*:\\s*)[-+0-9.eE]+", "${1}1.0");
+                    if (fixedText != text) Ini.SafeWriteAllText(json, fixedText);
+                }
                 bool restored;
                 string exeText = RestoreExeFromBackup(exe, backup, out restored);
+                // Dec 10 2026 review: the launcher's own leftovers go too. The exe backup only once the exe is
+                // checked to be the original (restored now, or already); a backup that did not match is kept.
+                if (File.Exists(backup) && GetExeState() == ExeState.Original)
+                {
+                    File.Delete(backup);
+                    removed.Add("DetroitBecomeHuman_orig.exe");
+                }
+                List<string> leftovers = new List<string>();
+                foreach (string name in new string[] { "ReShade.ini", GraphicOptionsFile, WindowInfoFile })
+                {
+                    leftovers.Add(name + ".dgi-bak");   // the previous version kept by Ini.SafeWrite*
+                    leftovers.Add(name + ".dgi-tmp");   // a write that was cut off
+                }
+                leftovers.Add("DetroitBecomeHuman.exe.dgi-tmp");
+                foreach (string name in ModFiles) leftovers.Add(name + ".new");   // a cut-off install or add-on swap
+                foreach (string name in leftovers)
+                {
+                    string path = Path.Combine(folder, name);
+                    try
+                    {
+                        if (!File.Exists(path)) continue;
+                        File.Delete(path);
+                        removed.Add(name);
+                    }
+                    catch (Exception) { }   // a leftover that can't be removed doesn't stop the uninstall
+                }
                 MessageBox.Show(this, removed.Count + " mod file(s) removed.\n" + exeText, Text);
             }
             catch (UnauthorizedAccessException)
@@ -6653,19 +7150,21 @@ namespace DbhLauncher
                 sb.AppendLine(FrameGenerationDll + ": " + (File.Exists(Path.Combine(folder, FrameGenerationDll)) ? "yes" : "no"));
                 string nvidiaMissing = MissingNvidiaFrameGenerationDlls(folder);
                 sb.AppendLine("NVIDIA Streamline files (DLSS frame generation): " + (nvidiaMissing.Length == 0 ? "all present" : "missing " + nvidiaMissing));
+                sb.AppendLine("MFGUnlocker.dll (multi frame generation, Dec 13 2026): " + (File.Exists(Path.Combine(folder, "MFGUnlocker.dll")) ? "yes" : "no"));
                 sb.AppendLine("Game options: " + GameOptionsSummary(folder));
                 sb.AppendLine();
                 sb.AppendLine("[" + Section + "]");
                 string[] keys = new string[] { "UpscalerBackend", "DLSSMode", "ResolutionScalePreset", "DLAASharpening",
-                    "UncapFps", "FrameLimit", "FrameLimitFps", "FrameLimitBackground", "FrameGeneration", "SSGIEnabled", "SSGIQuality", "SSGIResolution", "SSGIMethod", "SSGINormals", "SSGIIntensity", "SSGISecondBounce", "SSGIFadeDistance", "SSGIBounceLimit", "SSGIRadius", "SSGIThickness", "SSGIAmbientOcclusion", "SSGITemporalSmoothing", "DenoiseMode", "SSGIDenoiser", "ContactShadows", "ContactShadowsStrength", "ContactShadowsLength", "SkinDetail", "SkinSoftness", "SkinShine", "SkinQuality", "SkinColorBleed", "UpscalerCutReset", "UltraShadows", "UltraModelDetail", "UltraTextureMemory", "UltraVolumetrics", "SSSREnabled", "SSSRRays", "SSSRIntensity", "SSSRThickness", "SSSRIterations", "SSSRReflectUnflagged", "SSSRUnflaggedRays", "SSSRDenoiser", "CubemapOcclusion", "CubemapOcclusionStrength", "CubemapOcclusionRadius", "CubemapContactHardening", "CubemapContactHardeningStrength", "SSSRDenoiseStability", "SSSRDenoiseSharpness", "SSSRCache", "SSSRCacheUnflagged", "SSSRCacheQuality", "SSSRCacheIntensity", "SSSRCacheSharp", "SSSRCacheLookups", "SSSRSplit", "CompareShotKey", "SSSRCacheLayers", "SSSRCacheLifetime", "SSSRCacheMaxAge", "AOSource", "AOQuality", "AORadius", "AOStrength", "FSRJitterMode", "FSRJitterCancel", "FSRVersion", "DLSSPreset", "DLSSJitterMode", "DLSSMVJittered", "AspectRatioMode", "DepthOfFieldMode", "OutputMode", "ToneMapTypeV2", "PeakBrightnessSource", "ToneMapPeakNits", "ToneMapGameNits", "ToneMapUINits", "CASMode", "CASStrength", "ColorGradeExposure", "ColorGradeHighlights", "ColorGradeShadows", "ColorGradeContrast", "ColorGradeSaturation", "SceneGradeStrength", "FilmGrain", "BloomStrength", "BloomThreshold", "BloomSize",
+                    "UncapFps", "FrameLimit", "FrameLimitFps", "FrameLimitBackground", "FrameGeneration", "FrameGenerationMultiplier", "MfgUnlocker", "SSGIEnabled", "SSGIQuality", "SSGIResolution", "SSGIMethod", "SSGINormals", "SSGIIntensity", "SSGISecondBounce", "SSGIFadeDistance", "SSGIBounceLimit", "SSGIRadius", "SSGIThickness", "SSGIAmbientOcclusion", "SSGITemporalSmoothing", "DenoiseMode", "SSGIDenoiser", "ContactShadows", "ContactShadowsStrength", "ContactShadowsLength", "SkinDetail", "SkinSoftness", "SkinShine", "SkinQuality", "SkinColorBleed", "UltraShadows", "UltraModelDetail", "UltraTextureMemory", "UltraVolumetrics", "SSSREnabled", "SSSRRays", "SSSRIntensity", "SSSRThickness", "SSSRIterations", "SSSRReflectUnflagged", "SSSRUnflaggedRays", "SSSRDenoiser", "CubemapOcclusion", "CubemapOcclusionStrength", "CubemapOcclusionRadius", "CubemapContactHardening", "CubemapContactHardeningStrength", "SSSRDenoiseStability", "SSSRDenoiseSharpness", "SSSRCache", "SSSRCacheUnflagged", "SSSRCacheQuality", "SSSRCacheIntensity", "SSSRCacheSharp", "SSSRCacheLookups", "SSSRSplit", "CompareShotKey", "SSSRCacheLayers", "SSSRCacheLifetime", "SSSRCacheMaxAge", "AOSource", "AOQuality", "AORadius", "AOStrength", "FSRJitterMode", "FSRJitterCancel", "FSRVersion", "DLSSPreset", "DLSSJitterMode", "DLSSMVJittered", "AspectRatioMode", "DepthOfFieldMode", "OutputMode", "ToneMapTypeV2", "PeakBrightnessSource", "ToneMapPeakNits", "ToneMapGameNits", "ToneMapUINits", "CASMode", "CASStrength", "ColorGradeExposure", "ColorGradeHighlights", "ColorGradeShadows", "ColorGradeContrast", "ColorGradeSaturation", "SceneGradeStrength", "FilmGrain", "BloomStrength", "BloomThreshold", "BloomSize",
                     // The Vanilla switch and the debug views: a left-on one looks like a broken mod (Dec 2 2026 code review).
                     "ContactShadowsFlickerFilter", "ModToggleKey", "SSGIGameAlbedo",
                     "JitterPattern", "TextureSharpness", "FSRBrightPixelStability", "FSRThinObjectStability", "WetSurfaceMask",
-                    "ContactShadowsLamps", "ContactShadowsBeforeGlass", "SSSRRoughnessShortcuts", "AOTemporalFilter", "AOSkipGamePasses", "AOColorBounce",
+                    "ContactShadowsLamps", "ContactShadowsBeforeGlass", "SSSRRoughnessShortcuts", "SSSREarlyExit", "AOTemporalFilter", "AOSkipGamePasses", "AOColorBounce",
                     "MotionBlurShutter", "MotionBlurQuality", "EvenMotionBlur", "LookFilmPrint", "LookNatural", "LookNightVision", "LookHalation",
                     // Ray tracing (experimental).
                     "RayTracing", "RtPoc", "RtPocView", "RtPocRays", "RtPocSpecOcc", "RtPocDenoise", "RtPocGhosts", "RtPocMemory", "RtPocUnflagged", "RtPocAim",
                     "RtPocShadows", "RtPocAo", "RtPocGi", "RtPocGiRays", "RtPocAlbedo", "RtPocGiDenoise", "RtToggleKey", "RtPocLabel",
+                    "RtPocShadowMap", "RtPocMaterialsLive", "RtPocLampViews", "RtPocWiderCulling", "RtPocShine", "RtPocSunSoft", "RtPocGlass",
                     "RtPocShadowView", "RtPocAoView", "RtPocGiView", "LookLightLevelView",
                     "ModEffects", "BloomDebugView", "SSGIDebugView", "ContactShadowsDebugView", "AODebugView", "SSSRDenoiseDebug", "SSSRDebugView", "CubemapOcclusionDebugView", "RenderDebugMode", "RenderDebugDashboard" };
                 foreach (string key in keys)
@@ -6725,6 +7224,8 @@ namespace DbhLauncher
         const int BugReportMaxDumps = 5;
         const int BugReportDumpDays = 3;
 
+        bool bugReportBusy;
+
         void MakeBugReport()
         {
             string folder = txtFolder.Text;
@@ -6733,7 +7234,9 @@ namespace DbhLauncher
                 MessageBox.Show(this, "Choose the game folder first (Game page).", Text);
                 return;
             }
+            if (bugReportBusy) return;
             string zipPath = "";
+            string diag;
             try
             {
                 string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
@@ -6741,45 +7244,88 @@ namespace DbhLauncher
                 zipPath = Path.Combine(desktop, "DGI bug report " + DateTime.Now.ToString("yyyy-MM-dd HHmm") + ".zip");
                 for (int n = 2; File.Exists(zipPath); n++)
                     zipPath = Path.Combine(desktop, "DGI bug report " + DateTime.Now.ToString("yyyy-MM-dd HHmm") + " (" + n + ").zip");
-
-                StringBuilder notes = new StringBuilder();
-                List<FileInfo> dumps = RecentCrashDumps(folder, notes);
-                string diag;
+                // The diagnostics read the controls, so they are collected here, on the window's thread.
                 try { diag = BuildDiagnosticsText(folder); }
                 catch (Exception ex) { diag = "Could not collect the diagnostics: " + ex.Message + "\r\n"; }
-
-                using (SimpleZip zip = new SimpleZip(zipPath))
-                {
-                    zip.Add("diagnostics.txt", Encoding.UTF8.GetBytes(
-                        diag + "\r\nBug report made " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") +
-                        (GameRunning() ? " (the game was running)" : "") + "\r\n" + notes.ToString()), DateTime.Now);
-                    AddLogToZip(zip, Path.Combine(folder, "ReShade.log"));
-                    foreach (string name in new string[] { "ReShade.ini", GraphicOptionsFile, WindowInfoFile })
-                        AddFileToZip(zip, Path.Combine(folder, name), "settings/" + name);
-                    AddFileToZip(zip, configPath, "settings/launcher.ini");
-                    foreach (FileInfo d in dumps)
-                        AddFileToZip(zip, d.FullName, "crash dumps/" + d.Name);
-                }
-
-                long size = new FileInfo(zipPath).Length;
-                try { Process.Start("explorer.exe", "/select,\"" + zipPath + "\""); } catch { }
-                MessageBox.Show(this,
-                    "Bug report saved on your desktop:\n" + Path.GetFileName(zipPath) + " (" + (size + 1023) / 1024 + " KB, " +
-                    dumps.Count + " crash dump(s)).\n\n" +
-                    "Attach this file to your bug report and say what you did when the problem happened.\n" +
-                    "It holds the mod's log, your mod and game settings and recent crash files. File paths in it can show your Windows user name.",
-                    Text);
-            }
-            catch (UnauthorizedAccessException)
-            {
-                try { if (zipPath.Length > 0 && File.Exists(zipPath)) File.Delete(zipPath); } catch { }
-                MessageBox.Show(this, "Could not write the bug report to " + zipPath + " (access denied).", Text);
             }
             catch (Exception ex)
             {
-                try { if (zipPath.Length > 0 && File.Exists(zipPath)) File.Delete(zipPath); } catch { }
                 MessageBox.Show(this, "Could not make the bug report:\n" + ex.Message, Text);
+                return;
             }
+
+            // Dec 10 2026 review: the zip is written on a background thread (crash dumps can be tens of MB, and the
+            // window froze meanwhile); the button is greyed out until it is done.
+            bugReportBusy = true;
+            if (btnBugReport != null) { btnBugReport.Enabled = false; btnBugReport.Text = "Making bug report..."; }
+            string config = configPath;
+            string target = zipPath;
+            System.Threading.Thread worker = new System.Threading.Thread(delegate()
+            {
+                string error = null;
+                bool denied = false;
+                long size = 0;
+                int dumpCount = 0;
+                try
+                {
+                    StringBuilder notes = new StringBuilder();
+                    List<FileInfo> dumps = RecentCrashDumps(folder, notes);
+                    dumpCount = dumps.Count;
+                    using (SimpleZip zip = new SimpleZip(target))
+                    {
+                        zip.Add("diagnostics.txt", Encoding.UTF8.GetBytes(
+                            diag + "\r\nBug report made " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") +
+                            (GameRunning() ? " (the game was running)" : "") + "\r\n" + notes.ToString()), DateTime.Now);
+                        AddLogToZip(zip, Path.Combine(folder, "ReShade.log"));
+                        foreach (string name in new string[] { "ReShade.ini", GraphicOptionsFile, WindowInfoFile })
+                            AddFileToZip(zip, Path.Combine(folder, name), "settings/" + name);
+                        AddFileToZip(zip, config, "settings/launcher.ini");
+                        foreach (FileInfo d in dumps)
+                            AddFileToZip(zip, d.FullName, "crash dumps/" + d.Name);
+                    }
+                    size = new FileInfo(target).Length;
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    denied = true;
+                }
+                catch (Exception ex)
+                {
+                    error = ex.Message;
+                }
+                if (denied || error != null)
+                {
+                    try { if (File.Exists(target)) File.Delete(target); } catch { }
+                }
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        bugReportBusy = false;
+                        if (btnBugReport != null) { btnBugReport.Enabled = true; btnBugReport.Text = "Make bug report"; }
+                        if (denied)
+                        {
+                            MessageBox.Show(this, "Could not write the bug report to " + target + " (access denied).", Text);
+                            return;
+                        }
+                        if (error != null)
+                        {
+                            MessageBox.Show(this, "Could not make the bug report:\n" + error, Text);
+                            return;
+                        }
+                        try { Process.Start("explorer.exe", "/select,\"" + target + "\""); } catch { }
+                        MessageBox.Show(this,
+                            "Bug report saved on your desktop:\n" + Path.GetFileName(target) + " (" + (size + 1023) / 1024 + " KB, " +
+                            dumpCount + " crash dump(s)).\n\n" +
+                            "Attach this file to your bug report and say what you did when the problem happened.\n" +
+                            "It holds the mod's log, your mod and game settings and recent crash files. File paths in it can show your Windows user name.",
+                            Text);
+                    });
+                }
+                catch (Exception) { }   // the window was closed meanwhile
+            });
+            worker.IsBackground = true;
+            worker.Start();
         }
 
         // Crash dumps of the game from the last few days: Detroit's own (GUID-named .dmp in the game folder) and
@@ -6847,7 +7393,25 @@ namespace DbhLauncher
         {
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
             FileInfo fi = new FileInfo(path);
-            zip.Add(name, ReadShared(path, 0, (int)Math.Min(fi.Length, int.MaxValue)), fi.LastWriteTime);
+            // Dec 10 2026 review: streamed into the zip, not read into memory whole.
+            zip.AddStreamed(name, fi.LastWriteTime, delegate(Stream to) { CopyShared(path, 0, fi.Length, to); });
+        }
+
+        // Copies `count` bytes of `path` from `offset` into `to`, 1 MB at a time (fewer if the file is shorter).
+        static void CopyShared(string path, long offset, long count, Stream to)
+        {
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                fs.Seek(offset, SeekOrigin.Begin);
+                byte[] buffer = new byte[1 << 20];
+                while (count > 0)
+                {
+                    int r = fs.Read(buffer, 0, (int)Math.Min(buffer.Length, count));
+                    if (r <= 0) break;
+                    to.Write(buffer, 0, r);
+                    count -= r;
+                }
+            }
         }
 
         // ReShade.log can reach a few MB in a long session; past the limit keep its first 512 KB (the setup lines)
@@ -6863,14 +7427,14 @@ namespace DbhLauncher
             }
             const int head = 512 * 1024;
             int tail = (int)(BugReportLogLimit - head);
-            byte[] a = ReadShared(path, 0, head);
-            byte[] b = ReadShared(path, fi.Length - tail, tail);
             byte[] gap = Encoding.UTF8.GetBytes("\r\n\r\n... (" + (fi.Length - head - tail) / 1024 + " KB of the log left out by the launcher) ...\r\n\r\n");
-            byte[] all = new byte[a.Length + gap.Length + b.Length];
-            Buffer.BlockCopy(a, 0, all, 0, a.Length);
-            Buffer.BlockCopy(gap, 0, all, a.Length, gap.Length);
-            Buffer.BlockCopy(b, 0, all, a.Length + gap.Length, b.Length);
-            zip.Add("ReShade.log", all, fi.LastWriteTime);
+            // Dec 10 2026 review: streamed (start, note, end) instead of joined in memory.
+            zip.AddStreamed("ReShade.log", fi.LastWriteTime, delegate(Stream to)
+            {
+                CopyShared(path, 0, head, to);
+                to.Write(gap, 0, gap.Length);
+                CopyShared(path, fi.Length - tail, tail, to);
+            });
         }
 
         void LaunchGame()
@@ -6904,8 +7468,11 @@ namespace DbhLauncher
                 }
             }
 
-            if (GetExeState() == ExeState.Original
-                && ((chkUpscale.Checked && cmbScale.SelectedIndex >= 2) || chkAutoPatch.Checked))
+            // Dec 10 2026 review: the exe is patched only when the settings need it (upscaling on with a render scale
+            // below the game's 70% minimum, the same rule as the status banner). Automatic patching used to patch it at
+            // every launch even then; now it only skips the question.
+            bool patchNeeded = chkUpscale.Checked && cmbScale.SelectedIndex >= 2;
+            if (patchNeeded && GetExeState() == ExeState.Original)
             {
                 bool doPatch = chkAutoPatch.Checked;
                 if (!doPatch)
@@ -6914,6 +7481,7 @@ namespace DbhLauncher
                         "The selected resolution scale is below the game's 70% minimum and the exe is not patched, so the game would use 70%.\n\nPatch the exe now?",
                         Text, MessageBoxButtons.YesNo) == DialogResult.Yes;
                 }
+                // Dec 8 2026 (code skim L7): a failed patch stops the launch (the patch is needed here).
                 if (doPatch && !PatchExe()) return;
             }
 

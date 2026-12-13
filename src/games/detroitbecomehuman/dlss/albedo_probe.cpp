@@ -194,6 +194,7 @@ std::unordered_map<std::uint64_t, ExtendedPass> g_extended;             // rende
 std::unordered_map<std::uint64_t, PatchedModule> g_patched_modules;     // original module -> patched
 std::vector<AlbedoImage> g_images;                                      // one per framebuffer size
 std::unordered_map<std::uint64_t, std::size_t> g_framebuffer_images;    // framebuffer -> image index
+VkDevice g_images_device = VK_NULL_HANDLE;  // the device our images belong to (Dec 10 2026 review). Under g_mutex.
 std::atomic<std::uint64_t> g_albedo_serial = 0u;                        // non-skin G-buffer begins
 std::atomic<std::uint64_t> g_albedo_current = ~0ull;                    // image index of the last begin
 std::atomic<std::uint64_t> g_albedo_reads = 0u;                         // consumer reads (window)
@@ -530,10 +531,35 @@ VKAPI_ATTR void VKAPI_CALL HookDestroyRenderPass(VkDevice device, VkRenderPass p
 }
 
 // ---- Framebuffers ----------------------------------------------------------------------------
-// Our albedo image for a framebuffer size (made on first use; kept for the session). Under g_mutex.
+// Dec 10 2026 review: our images for a size the game no longer draws at are freed once the last game framebuffer that
+// holds them is destroyed (the game destroys a framebuffer only after the GPU is done with it) and they are not the
+// latest G-buffer's (what LatestAlbedo hands out). Before, every DLSS mode or window size change left ~16 bytes per
+// pixel behind for the session. The slot stays (indices are kept) and is reused by the next new size. Under g_mutex.
+void FreeAlbedoImageIfUnused(VkDevice device, std::size_t index) {
+  if (index >= g_images.size() || g_images[index].image == VK_NULL_HANDLE) return;
+  if (index == g_albedo_current.load(std::memory_order_acquire)) return;
+  for (const auto& [framebuffer, used] : g_framebuffer_images) {
+    if (used == index) return;
+  }
+  if (g_next.destroy_image == nullptr || g_next.destroy_image_view == nullptr || g_next.free_memory == nullptr) return;
+  AlbedoImage& a = g_images[index];
+  Log(std::format("freed our Material Colors images {}x{} (no framebuffer uses them any more)", a.width, a.height));
+  const auto drop = [&](VkImage image, VkDeviceMemory memory, VkImageView view) {
+    if (view != VK_NULL_HANDLE) g_next.destroy_image_view(device, view, nullptr);
+    if (image != VK_NULL_HANDLE) g_next.destroy_image(device, image, nullptr);
+    if (memory != VK_NULL_HANDLE) g_next.free_memory(device, memory, nullptr);
+  };
+  drop(a.image, a.memory, a.view);
+  drop(a.lighting_image, a.lighting_memory, a.lighting_view);
+  drop(a.info_image, a.info_memory, a.info_view);
+  a = {};  // width 0: never matches; reused by AlbedoImageFor
+}
+
+// Our albedo image for a framebuffer size (made on first use). Under g_mutex.
 [[nodiscard]] std::size_t AlbedoImageFor(VkDevice device, std::uint32_t width, std::uint32_t height) {
+  g_images_device = device;
   for (std::size_t i = 0u; i < g_images.size(); ++i) {
-    if (g_images[i].width == width && g_images[i].height == height) return i;
+    if (g_images[i].width == width && g_images[i].height == height && g_images[i].image != VK_NULL_HANDLE) return i;
   }
   if (g_next.create_image == nullptr || g_next.image_requirements == nullptr || g_next.allocate_memory == nullptr
       || g_next.bind_image_memory == nullptr || g_next.create_image_view == nullptr) {
@@ -614,14 +640,25 @@ VKAPI_ATTR void VKAPI_CALL HookDestroyRenderPass(VkDevice device, VkRenderPass p
     return fail();
   }
   if (!make(kInfoFormat, &a.info_image, &a.info_memory, &a.info_view, &info_bytes)) return fail();
-  g_images.push_back(a);
+  std::size_t slot = g_images.size();
+  for (std::size_t i = 0u; i < g_images.size(); ++i) {
+    if (g_images[i].image == VK_NULL_HANDLE) {  // a freed slot (Dec 10 2026 review)
+      slot = i;
+      break;
+    }
+  }
+  if (slot == g_images.size()) {
+    g_images.push_back(a);
+  } else {
+    g_images[slot] = a;
+  }
   ++g_output.images;
   Log(std::format("albedo output: made our albedo image {}x{} (image 0x{:X}, {:.1f} MB), lighting image "
                   "(0x{:X}, {:.1f} MB) and material info image (0x{:X}, {:.1f} MB)",
                   width, height, Opaque(a.image), static_cast<double>(albedo_bytes) / 1048576.0,
                   Opaque(a.lighting_image), static_cast<double>(lighting_bytes) / 1048576.0, Opaque(a.info_image),
                   static_cast<double>(info_bytes) / 1048576.0));
-  return g_images.size() - 1u;
+  return slot;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL HookCreateFramebuffer(VkDevice device, const VkFramebufferCreateInfo* info,
@@ -715,7 +752,12 @@ VKAPI_ATTR void VKAPI_CALL HookDestroyFramebuffer(VkDevice device, VkFramebuffer
     if (framebuffer != VK_NULL_HANDLE) {
       const std::lock_guard lock(g_mutex);
       g_framebuffers.erase(Opaque(framebuffer));
-      g_framebuffer_images.erase(Opaque(framebuffer));
+      const auto used = g_framebuffer_images.find(Opaque(framebuffer));
+      if (used != g_framebuffer_images.end()) {
+        const std::size_t index = used->second;
+        g_framebuffer_images.erase(used);
+        FreeAlbedoImageIfUnused(device, index);
+      }
     }
   } catch (...) {
   }
@@ -1146,7 +1188,11 @@ const VkRenderPassBeginInfo* ExtendBegin(const VkRenderPassBeginInfo* info, VkRe
     }
     if (pass->second.skin) return info;
     if (image != g_framebuffer_images.end()) {
-      g_albedo_current.store(image->second, std::memory_order_release);
+      const std::uint64_t previous = g_albedo_current.exchange(image->second, std::memory_order_acq_rel);
+      // A size change: the previous size's images go once no framebuffer holds them (Dec 10 2026 review).
+      if (previous != image->second && previous != ~0ull) {
+        FreeAlbedoImageIfUnused(g_images_device, static_cast<std::size_t>(previous));
+      }
       g_albedo_serial.fetch_add(1u, std::memory_order_acq_rel);
       ++g_output.begins;
     }
